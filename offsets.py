@@ -976,6 +976,17 @@ LC_GADGETS = {
         'pop_rbx_r14': 0x3B107, 'add_rax_rdi': 0x409F8, 'call_rax': 0x00051, 'jmp_rax': 0x00092,
         'memset_entry': 0x14700,
     },
+    # 14.00 — verified from the local 14.00-labeled libSceLibcInternal.sprx dump
+    # (build J03984597, same 14.00 dump batch as the console-verified
+    # libkernel_web.sprx).  memset export NID 8zTFvBIAIN8 = 0x14850.
+    '14.00': {
+        'pop_rdi': 0x33DE2, 'pop_rsi': 0x3B0D9, 'pop_rdx': 0x5AC63,
+        'pop_rax': 0x465DE, 'pop_rcx': 0x46B03, 'pivot': 0x39B02,
+        'store': 0x183C7, 'load_rdi': 0x361F0, 'ret': 0x33DE3,
+        'pop_rbx_r14': 0x3B0D7, 'add_rax_rdi': 0x408F8,
+        'call_rax': 0x00051, 'jmp_rax': 0x00092,
+        'memset_entry': 0x14850,
+    },
 }
 # ═══════════════════════════════════════════════════════════════════
 # libkernel_sys — syscall wrappers and gadgets
@@ -1426,6 +1437,23 @@ LK_WRAPPERS = {
         'aio_submit_cmd': 0x032B0, 'aio_multi_wait': 0x031F0, 'aio_multi_poll': 0x03210, 'aio_multi_cancel': 0x03250,         'aio_submit_read': 0x175E0,
         'sysctlbyname': 0x12260, '__sysctl': 0x01170, 'jitshm_create': 0x02370,         'close_entry': 0x00490,
         'pop_rbx_r14': 0x2F3DF, 'mov_r8_rbx_call_r14': 0x2BEBE, 'clean_syscall': 0x003D7, 'kernel_dlsym': 0x36900,
+    },
+    # 14.00 — libkernel_sys.sprx local dump (NID-confirmed close/read/write/socket;
+    # syscall wrappers scanned at 48 c7 c0 <nr> + mov r10,rcx;syscall).
+    '14.00': {
+        'read': 0x00440, 'write': 0x00460, 'close': 0x004A0, 'open': 0x00480,
+        'getpid': 0x005C0, 'getppid': 0x007E0, 'getuid': 0x00640,
+        'geteuid': 0x00660, 'getegid': 0x00820, 'getgid': 0x00880,
+        'recvfrom': 0x006E0, 'socket': 0x00BE0, 'connect': 0x00C00,
+        'setsockopt': 0x00CC0, 'socketpair': 0x00F40,
+        'sysctl': 0x01180, 'mmap': 0x01FC0, 'pipe2': 0x03500,
+        'aio_submit_cmd': 0x0, 'aio_multi_wait': 0x0, 'aio_multi_poll': 0x0,
+        'aio_multi_cancel': 0x0, 'aio_submit_read': 0x17540,
+        'sysctlbyname': 0x121A0, '__sysctl': 0x01180, 'jitshm_create': 0x0,
+        'close_entry': 0x004A0,
+        'pop_rbx_r14': 0x357B9, 'mov_r8_rbx_call_r14': 0x2BDBE,
+        'clean_syscall': 0x003E7, 'kernel_dlsym': 0x36790,
+        'load_start_module': 0x35B00,
     },
 }
 # ═══════════════════════════════════════════════════════════════════

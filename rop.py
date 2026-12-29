@@ -56,16 +56,16 @@ def set_firmware(fw):
 
     N_SENDNOTIF  = _sn['sendnotif']
     N_PLT_USLEEP = _sn['plt_usleep']
-    N_PLT_IOCTL  = _sn['plt_ioctl']
+    N_PLT_IOCTL  = _sn.get('plt_ioctl')
     N_PLT_SOCKETEX = _sn['plt_socketex']
     N_PLT_BIND   = _sn['plt_bind']
     N_PLT_LISTEN = _sn['plt_listen']
     N_PLT_ACCEPT = _sn['plt_accept']
     N_PLT_READ   = _sn['plt_read']
     N_PLT_MEMCPY = _sn['plt_memcpy']
-    N_PLT_PTHREAD_CREATE = _sn['plt_pthread_create']
-    N_PLT_PTHREAD_JOIN   = _sn['plt_pthread_join']
-    N_PLT_MUTEX_UNLOCK   = _sn['plt_pthread_mutex_unlock']
+    N_PLT_PTHREAD_CREATE = _sn.get('plt_pthread_create')
+    N_PLT_PTHREAD_JOIN   = _sn.get('plt_pthread_join')
+    N_PLT_MUTEX_UNLOCK   = _sn.get('plt_pthread_mutex_unlock')
     N_OFF_CONN_FD    = 0x85000
     N_OFF_TMR6       = _sn['timer_mgr']
     N_OFF_TMR6_HEAD  = _sn['timer_mgr'] + 8
