@@ -206,6 +206,16 @@ The full exploit completes in a single DHCPv6 exchange:
 - [Singh2996](https://github.com/Singh2996) for 7.61 relapse fixes (firmware-aware buffers, proc_aio_info, post_esc patching, gadget lookups)
 - [15432](https://github.com/15432) for 4.51 relapse fixes (RSI/RDX ordering, CONN_FD relocation, oid_c/walk_counter corrections, derive_N alternate slot, GOT leak retry)
 
+### Firmware 14.00 native GPU chain
+
+- [MotoSquid/PS5-14.00-BluPoint-Native-GPU](https://github.com/MotoSquid/PS5-14.00-BluPoint-Native-GPU) — 14.00 native GPU/fd-table kernel chain (`--native-gpu-growth`), write-up, evidence and `probe757_payload.elf`. The 14.00 chain in this fork derives from its `patches/blupoint-14.00-native-gpu-v1.patch` (base `87255d2`), plus the on-boot/robustness changes documented above.
+- PS5 Kraken / Inkjet / probe757 research (MotoSquid and contributors) — origin of the 14.00 GPU/PTE/fd-table stage; `probe757_payload.elf` is stock elfldr-v0.28.elf from the [ps5-payload-dev/elfldr](https://github.com/ps5-payload-dev/elfldr) lineage (GPL-3.0-or-later).
+- [AniketosHEN 2.1](https://github.com/Andrew-dll/AniketosHEN_2.0) (`aniketoshen-1400/bootstrapper.elf`) — HEN payload (GPL-3.0); 14.00 port from the Kraken artifacts.
+- [kstuff-ng](https://github.com/mja00/kstuff-ng) (`kstuff-ng-14.00-notf-fpkgp2-p3.elf`, optional — only loaded with `MOTO_NO_KSTUFF=0`) — credits EchoStretch, Drakmor, Pharaoh2k, ArkSama, Fuuko, mja00 (GPL-3.0).
+- `shellui-toolbox.elf` — optional ShellUI reset/reinject helper from the Kraken artifacts.
+
+Original additions of the 14.00 native GPU chain (MotoSquid release and the changes in this fork) are licensed **GPL-3.0-or-later**; third-party components keep their own licenses. Upstream `ps5-blu-point` has no explicit license file.
+
 ## License
 
-This project is released for educational and research purposes. Use responsibly.
+This project is released for educational and research purposes. Use responsibly. Original additions of the 14.00 native GPU chain (this fork and the MotoSquid release it derives from) are GPL-3.0-or-later.
