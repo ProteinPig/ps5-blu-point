@@ -6,6 +6,8 @@ https://github.com/user-attachments/assets/3fa6a87e-b61e-4d9c-bab6-b09c4fc2942c
 
 **Patched in PS5 system software 14.42.** The OOB read and stack overflow are both fixed. This release is for educational and archival purposes — if your PS5 is on 14.42 or later, these vulnerabilities no longer exist.
 
+> **Firmware 14.00: full chain to HEN works in this fork** (branch `motosquid-native-gpu-stable`). Relapse is patched on 14.00, so the kernel step is replaced by a native GPU fd-table growth chain (`--native-gpu-growth`: 2048 → 4096 → 8192) plus an on-boot Solicit filter (`MOTO_BOOT_DELAY`), ending in **AniketosHEN 2.1 `HEN_LIVE` (`shellui:true`) without kstuff**. Measured on retail 14.00 (on-boot manual, `MOTO_BOOT_DELAY=12`, `MOTO_LEVELS=2048,4096,8192`): **HEN_LIVE 9/10** in the last 10-run tanda (6× level 2048, 3× rescue at 4096, 1 HEN-FAIL). Runs where no usable free-list tail exists at any growth level stop cleanly (SIN-COLA, no crash) — that heap lottery depends on the boot. See [Firmware 14.00 — full chain to HEN](#firmware-1400--full-chain-to-hen-on-boot).
+
 > **System stability is not guaranteed.** The exploit hijacks a DHCPv6 timer callback inside `libSceNet`'s timer manager thread and corrupts the timer chain and session list via heap unlink. While `repair_net_state` zeroes the corrupted data structures and releases the sceNetSync(3) mutex, the hijacked thread either halts in an infinite sleep or exits via `scePthreadExit`, and the network stack internals remain in a non-standard state. PSN sign-in, "Test Internet Connection", and network-heavy operations after exploitation may behave unexpectedly or crash. A full power cycle restores normal operation.
 
 ## Vulnerabilities
@@ -25,7 +27,7 @@ All three vulnerabilities confirmed present via static analysis (MOVBE cluster +
 | **2.00–5.50** | 19 versions | **Full jailbreak** (mov_rdx_rsi fallback, LC R8 JOP) | 4.51, 5.02 |
 | **6.00–7.61** | 9 versions | **Full jailbreak** (LC R8 JOP fallback) | 7.20, 7.40, 7.61 |
 | **8.00–13.60** | 28 versions | **Full jailbreak** (DHCPv6 → KASLR → relapse → kexec) | 9.40, 11.40, 12.00, 12.70, 13.20, 13.40, 13.60 |
-| **14.00** | 1 version | **DHCPv6 RCE** (userland PoC) | Notification RCE live-tested on retail. Relapse patched on 14.00 |
+| **14.00** | 1 version | **Full chain to HEN** — DHCPv6 RCE → native GPU fd-table growth (2048/4096/8192) → AniketosHEN 2.1 (`--native-gpu-growth`, no kstuff) | Retail 14.00: **HEN_LIVE** (9/10 on-boot runs; 18/19 when a free-list tail was present). Relapse patched on 14.00 |
 | 14.10–14.23 | — | Vulns confirmed, offsets not derived | — |
 | 14.40 | — | **Unknown** | Needs vuln test to determine if patched |
 | **14.42+** | — | **Patched** | OOB read and stack overflow both fixed |
@@ -71,7 +73,8 @@ When the PS5 performs "Test Internet Connection" (or boots with networking enabl
 |------|---------|
 | `vuln_test.py` | Firmware-independent vulnerability tester — confirms OOB read and DNS overflow, no offsets needed |
 | `poc.py` | Proof-of-concept RCE — displays an attacker-controlled notification on the PS5 screen |
-| `exploit.py` | Full exploit chain — ASLR bypass, GOT leak, ROP, TCP pivot, KASLR leak, kernel exploit, jailbreak |
+| `exploit.py` | Full exploit chain — ASLR bypass, GOT leak, ROP, TCP pivot, KASLR leak, kernel exploit, jailbreak; on 14.00 also the delayed-HIT filter (`MOTO_BOOT_DELAY`) |
+| `gpu_native.py` | Native GPU chain for 14.00 (`--native-gpu-growth`): file-table growth (2048/4096/8192), live fd-table swap, ARW, payload call, post-call boot gate and auto-HEN (AniketosHEN 2.1, no kstuff) |
 | `offsets.py` | Firmware-specific offsets for libSceNet, libSceLibcInternal, libkernel_sys, and kernel (57 versions) |
 | `rop.py` | ROP chain builder with firmware-aware gadget selection (`set_r8`, `set_args`, `pop_rdx` fallbacks) |
 | `kaslr_leak.py` | KASLR leak payload (route socket trick) |
@@ -143,6 +146,37 @@ Then trigger **"Test Internet Connection"** on the PS5. The exploit completes in
 
 `--forever` runs a persistent DHCPv6 server that stays up and jailbreaks any PS5 that sends a Solicit. Each PS5's TCP exploit phase runs in a background thread so the server can handle multiple consoles simultaneously. If a PS5 is already jailbroken (elfldr's port 9021 is open), it's skipped. Press Ctrl+C to stop.
 
+### Firmware 14.00 — full chain to HEN (on boot)
+
+Relapse is patched on 14.00. With `--native-gpu-growth` the exploit uses an alternative chain instead: ARW over the native GPU driver, fd-table growth (2048 → 4096 → 8192) with a live fd-table swap, a single payload call, and auto-HEN (`aniketoshen-1400/bootstrapper.elf`, **no kstuff** by default).
+
+The console has to be caught **on boot**: after a restart it performs its network self-test and sends DHCPv6 Solicit bursts; the exploit ignores the first bursts and answers the first one at least `MOTO_BOOT_DELAY` seconds after the first Solicit, so the system is matured (LNC/IPMI ready) when the HEN is loaded.
+
+```bash
+# Linux
+sudo MOTO_BOOT_DELAY=12 MOTO_LEVELS=2048,4096,8192 \
+  python3 exploit.py --iface eth0 --target-ip 10.77.0.2 --firmware 14.00 \
+  --native-gpu-growth --ra-interval 1
+```
+
+```powershell
+# Windows (admin PowerShell)
+$env:MOTO_BOOT_DELAY='12'; $env:MOTO_LEVELS='2048,4096,8192'
+python exploit.py --ifindex 2 --target-ip 10.77.0.2 --firmware 14.00 --native-gpu-growth --ra-interval 1
+```
+
+Then restart the PS5 and trigger **"Test Internet Connection"** during the boot (or let the boot self-test run). What happens:
+
+1. The first `Solicit` bursts are ignored; the first Solicit ≥ `MOTO_BOOT_DELAY` seconds after the first one is answered (`Solicit contestado`) → OOB leak (ASLR bypass).
+2. The fd-table growth ladder in `MOTO_LEVELS` is tried in order (2048 → 4096 → 8192) and the live table is swapped to fresh `/dev/zero` descriptors. A **free-list tail** is needed to hijack an fd table; the first level with a usable tail is used for the ARW injection.
+3. If **no level** yields a usable tail (`liveFps=0` / no tail), the exploit stops cleanly (`SIN-COLA`, console stays alive) — power-cycle and retry.
+4. With a tail: early probe hit → ARW → payload call (post-call boot gate; if the boot is not mature the HEN is not sent) → bootstrapper sent once to `:9021` → `getAppStatus: LNC_ISOK::0x80940004` → `HEN_LIVE shellui:true`. When the HEN daemon is up but shellui is still false, the exploit sends `shellui-toolbox.elf` (`<artifacts>/shellui-reset/`) automatically.
+
+- **Expected**: `HEN_LIVE shellui:true` in ~10–20 s after the hit (up to ~60 s when a toolbox reset is needed). A full power cycle is recommended between runs.
+- **Artifacts**: `aniketoshen-1400/bootstrapper.elf` (and `shellui-reset/shellui-toolbox.elf`) under the artifacts directory — `/artifacts` (Linux) or `E:\artifacts` on Windows (drive-relative `/artifacts` paths).
+- **Tuning**: `MOTO_BOOT_DELAY` (default 14 s; 12 s measured best for a fast HEN on boot) · `MOTO_LEVELS` (default `2048`; set `2048,4096,8192` for the full ladder) · `MOTO_HEN_EARLY_LNC_RETRY=1` (optional, default off: resend the bootstrapper while LNC is not ready; only helps if `:9021` is still accepting) · `MOTO_NO_KSTUFF=0` (also load kstuff) · `MOTO_SAVEDUMP=1` (save the growth dumps).
+- **Tip**: do not stream Remote Play during the boot — an active RP session lowers the chance of finding a free-list tail (1/9 vs 9/10 HEN_LIVE measured).
+
 ### Finding Your Interface (Windows)
 
 ```powershell
@@ -179,6 +213,16 @@ The full exploit completes in a single DHCPv6 exchange:
 - [Singh2996](https://github.com/Singh2996) for 7.61 relapse fixes (firmware-aware buffers, proc_aio_info, post_esc patching, gadget lookups)
 - [15432](https://github.com/15432) for 4.51 relapse fixes (RSI/RDX ordering, CONN_FD relocation, oid_c/walk_counter corrections, derive_N alternate slot, GOT leak retry)
 
+### Firmware 14.00 native GPU chain
+
+- [MotoSquid/PS5-14.00-BluPoint-Native-GPU](https://github.com/MotoSquid/PS5-14.00-BluPoint-Native-GPU) — 14.00 native GPU/fd-table kernel chain (`--native-gpu-growth`), write-up, evidence and `probe757_payload.elf`. The 14.00 chain in this fork derives from its `patches/blupoint-14.00-native-gpu-v1.patch` (base `87255d2`), plus the on-boot/robustness changes documented above.
+- PS5 Kraken / Inkjet / probe757 research (MotoSquid and contributors) — origin of the 14.00 GPU/PTE/fd-table stage; `probe757_payload.elf` is stock elfldr-v0.28.elf from the [ps5-payload-dev/elfldr](https://github.com/ps5-payload-dev/elfldr) lineage (GPL-3.0-or-later).
+- [AniketosHEN 2.1](https://github.com/Andrew-dll/AniketosHEN_2.0) (`aniketoshen-1400/bootstrapper.elf`) — HEN payload (GPL-3.0); 14.00 port from the Kraken artifacts.
+- [kstuff-ng](https://github.com/mja00/kstuff-ng) (`kstuff-ng-14.00-notf-fpkgp2-p3.elf`, optional — only loaded with `MOTO_NO_KSTUFF=0`) — credits EchoStretch, Drakmor, Pharaoh2k, ArkSama, Fuuko, mja00 (GPL-3.0).
+- `shellui-toolbox.elf` — optional ShellUI reset/reinject helper from the Kraken artifacts.
+
+Original additions of the 14.00 native GPU chain (MotoSquid release and the changes in this fork) are licensed **GPL-3.0-or-later**; third-party components keep their own licenses. Upstream `ps5-blu-point` has no explicit license file.
+
 ## License
 
-This project is released for educational and research purposes. Use responsibly.
+This project is released for educational and research purposes. Use responsibly. Original additions of the 14.00 native GPU chain (this fork and the MotoSquid release it derives from) are GPL-3.0-or-later.
