@@ -78,10 +78,10 @@ When the PS5 performs "Test Internet Connection" (or boots with networking enabl
 | `offsets.py` | Firmware-specific offsets for libSceNet, libSceLibcInternal, libkernel_sys, and kernel (57 versions) |
 | `rop.py` | ROP chain builder with firmware-aware gadget selection (`set_r8`, `set_args`, `pop_rdx` fallbacks) |
 | `kaslr_leak.py` | KASLR leak payload (route socket trick) |
-| `chains/` | Relapse kernel exploit (AIO multi-wait UAF, sysctl R/W, priv esc, kexp + elfldr) |
+| `chains/` | Relapse kernel exploit (AIO multi-wait UAF, sysctl R/W, priv esc, direct elfldr load via JIT ELF parser) |
 | `tools/verify.py` | Unified offset verification: NID resolution, byte patterns, chain structure, Unicorn emulation |
 | `tools/replay_chain.py` | ROP chain replay in Unicorn with GOT resolution, syscall hooks, and fd tracking |
-| `external/` | Third-party payloads: [kexp](https://github.com/ufm42/kexp), [elfldr](https://github.com/ps5-payload-dev/elfldr), post-escalation shellcode |
+| `external/` | [elfldr](https://github.com/ps5-payload-dev/elfldr) ELF loader, post-escalation shellcode |
 
 ## Usage
 
@@ -93,16 +93,16 @@ Confirms whether the OOB read and DNS stack overflow exist. No offsets needed.
 
 ```bash
 # Linux
-sudo python3 vuln_test.py --iface eth0 --target-ip 10.77.0.2
+sudo python3 vuln_test.py --iface eth0
 
 # Windows (admin PowerShell)
-python vuln_test.py --ifindex 2 --target-ip 10.77.0.2
+python vuln_test.py --ifindex 2
 
 # Test OOB leak only (non-destructive)
-sudo python3 vuln_test.py --iface eth0 --target-ip 10.77.0.2 --test oob
+sudo python3 vuln_test.py --iface eth0 --test oob
 
 # Test DNS overflow only (crashes the PS5 network stack)
-sudo python3 vuln_test.py --iface eth0 --target-ip 10.77.0.2 --test overflow
+sudo python3 vuln_test.py --iface eth0 --test overflow
 ```
 
 Then trigger **"Test Internet Connection"** on the PS5.
@@ -117,7 +117,7 @@ sudo python3 poc.py --iface eth0
 sudo python3 poc.py --iface eth0 --firmware 12.70
 
 # Windows (admin PowerShell)
-python poc.py --ifindex 2 --target-ip 10.77.0.2
+python poc.py --ifindex 2
 ```
 
 Then trigger **"Test Internet Connection"** on the PS5.
@@ -128,16 +128,23 @@ Runs the complete chain: ASLR bypass, code execution, KASLR leak, kernel privile
 
 ```bash
 # Linux (defaults to 13.20, specify --firmware for others)
-sudo python3 exploit.py --iface eth0 --target-ip 10.77.0.2 --payload relapse
+sudo python3 exploit.py --iface eth0 --payload relapse
 
 # Specify firmware explicitly
-sudo python3 exploit.py --iface eth0 --target-ip 10.77.0.2 --firmware 9.00
+sudo python3 exploit.py --iface eth0 --firmware 9.00
 
 # Dry run (stop after GOT leak, print library bases)
-sudo python3 exploit.py --iface eth0 --target-ip 10.77.0.2 --dry-run
+sudo python3 exploit.py --iface eth0 --dry-run
+
+# Forever mode — persistent server, jailbreaks any PS5 that connects
+sudo python3 exploit.py --iface eth0 --forever
 ```
 
-Then trigger **"Test Internet Connection"** on the PS5. The exploit completes in ~10 seconds from first Solicit.
+Then trigger **"Test Internet Connection"** on the PS5. The exploit completes in ~3 seconds from first Solicit.
+
+### Forever Mode
+
+`--forever` runs a persistent DHCPv6 server that stays up and jailbreaks any PS5 that sends a Solicit. Each PS5's TCP exploit phase runs in a background thread so the server can handle multiple consoles simultaneously. If a PS5 is already jailbroken (elfldr's port 9021 is open), it's skipped. Press Ctrl+C to stop.
 
 ### Firmware 14.00 — full chain to HEN (on boot)
 
@@ -195,12 +202,12 @@ The full exploit completes in a single DHCPv6 exchange:
 4. **ROP Overwrite** — Buffer overwrite arms a delayed timer with `LC_PIVOT`, stack pivot into ROP chain
 5. **TCP Pivot** — ROP opens a TCP listener, accepts a connection, reads the next-stage payload
 6. **KASLR Leak** — Route socket trick leaks a kernel return address
-7. **Relapse** — AIO multi-wait mode-0 UAF, sysctl OID corruption, kernel read/write, privilege escalation, kexp + elfldr launch
+7. **Relapse** — AIO multi-wait mode-0 UAF, sysctl OID corruption, kernel read/write, privilege escalation, direct elfldr load via JIT ELF parser (no kexp intermediate)
 
 ## Credits
 
 - Relapse kernel exploit (AIO multi-wait mode-0 UAF) by [ntfargo](https://github.com/ntfargo) and [soniciso1](https://github.com/soniciso1)
-- [wobkot](https://github.com/ufm42/wobkot) jailbreak tools and [kexp](https://github.com/ufm42/kexp) kernel exploit payload by [ufm42](https://github.com/ufm42)
+- [wobkot](https://github.com/ufm42/wobkot) jailbreak tools by [ufm42](https://github.com/ufm42)
 - [elfldr](https://github.com/ps5-payload-dev/elfldr) ELF loader by ps5-payload-dev
 - [Dr.Yenyen](https://github.com/DrYenyen) for domain knowledge and testing
 - [Singh2996](https://github.com/Singh2996) for 7.61 relapse fixes (firmware-aware buffers, proc_aio_info, post_esc patching, gadget lookups)
