@@ -78,10 +78,8 @@ services:
       # Fork on-boot / tuning knobs (see fork README).
       MOTO_BOOT_DELAY: ${MOTO_BOOT_DELAY:-14}
       MOTO_LEVELS: ${MOTO_LEVELS:-2048,4096,8192}
-      MOTO_NO_KSTUFF: ${MOTO_NO_KSTUFF:-1}
       MOTO_SAVEDUMP: ${MOTO_SAVEDUMP:-0}
       MOTO_RUN: ${MOTO_RUN:-}
-      MOTO_HEN_EARLY_LNC_RETRY: ${MOTO_HEN_EARLY_LNC_RETRY:-0}
       # 1 = skip an already-jailbroken PS5 (9021 open); do not re-trigger.
       MOTO_SKIP_JAILBROKEN: ${MOTO_SKIP_JAILBROKEN:-1}
       # 1 = after verifyOk withdraw the RA we advertised (cleanup-ra)

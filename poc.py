@@ -110,14 +110,6 @@ def extract_iaid(ia_na):
     return ia_na[:4] if ia_na and len(ia_na) >= 4 else b'\x00\x00\x00\x01'
 
 
-def peer_matches(cid, peer_mac):
-    """True if the ClientID carries the PS5's MAC. ClientID = 2-byte hw
-    type + link-layer address; the PS5 (hwtype 0x0003) puts its MAC at
-    offset 4. A LAN DHCPv6 solicitor (DUID-LL layout) does not match."""
-    if not peer_mac:
-        return True
-    want = bytes.fromhex(peer_mac.replace(':', '').replace('-', ''))
-    return cid[4:4 + len(want)] == want
 
 
 # ─── Platform Abstraction ────────────────────────────────────────

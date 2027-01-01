@@ -6,7 +6,13 @@ https://github.com/user-attachments/assets/3fa6a87e-b61e-4d9c-bab6-b09c4fc2942c
 
 **Patched in PS5 system software 14.42.** The OOB read and stack overflow are both fixed. This release is for educational and archival purposes — if your PS5 is on 14.42 or later, these vulnerabilities no longer exist.
 
-> **Firmware 14.00: full chain to HEN works in this fork** (branch `motosquid-native-gpu-stable`). Relapse is patched on 14.00, so the kernel step is replaced by a native GPU fd-table growth chain (`--native-gpu-growth`: 2048 → 4096 → 8192) plus an on-boot Solicit filter (`MOTO_BOOT_DELAY`), ending in **AniketosHEN 2.1 `HEN_LIVE` (`shellui:true`) without kstuff**. Measured on retail 14.00 (on-boot manual, `MOTO_BOOT_DELAY=12`, `MOTO_LEVELS=2048,4096,8192`): **HEN_LIVE 9/10** in the last 10-run tanda (6× level 2048, 3× rescue at 4096, 1 HEN-FAIL). Runs where no usable free-list tail exists at any growth level stop cleanly (SIN-COLA, no crash) — that heap lottery depends on the boot. See [Firmware 14.00 — full chain to HEN](#firmware-1400--full-chain-to-hen-on-boot).
+> **Firmware 14.00 jailbreak (jailbreak-only, no HEN) works in this fork.**
+> Relapse is patched on 14.00, so the kernel step is the native GPU fd-table
+> growth chain (`--native-gpu-growth`: 2048 → 4096 → 8192) plus an on-boot
+> Solicit filter (`MOTO_BOOT_DELAY`). After `verifyOk` it sends `MOTO_POST_ELF`
+> (default pldmgr v0.6.7) to the elfldr socksrv on TCP 9021 — **no HEN, no
+> kstuff, no `/artifacts`**. Runs where no usable free-list tail exists at any
+> growth level stop cleanly (no crash) — that heap lottery depends on the boot.
 
 > **System stability is not guaranteed.** The exploit hijacks a DHCPv6 timer callback inside `libSceNet`'s timer manager thread and corrupts the timer chain and session list via heap unlink. While `repair_net_state` zeroes the corrupted data structures and releases the sceNetSync(3) mutex, the hijacked thread either halts in an infinite sleep or exits via `scePthreadExit`, and the network stack internals remain in a non-standard state. PSN sign-in, "Test Internet Connection", and network-heavy operations after exploitation may behave unexpectedly or crash. A full power cycle restores normal operation.
 

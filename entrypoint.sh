@@ -4,7 +4,7 @@
 # Runs the fork's 14.00 native-GPU chain (--native-gpu-growth) as a loop:
 # after exploit.py exits, wait BLUPOINT_RESTART_DELAY seconds and run again.
 # Jailbreak-only: after verifyOk (MOTO_POST_ELF set) it sends pldmgr to the
-# elfldr socksrv (TCP 9021) and skips the HEN bootstrapper.  On-boot/tuning
+# elfldr socksrv (TCP 9021) and sends pldmgr (MOTO_POST_ELF).  On-boot/tuning
 # knobs are passed straight through as MOTO_* env.
 #
 # Requires network_mode: host + the PS5-facing NIC named by BLUPOINT_IFACE.
@@ -30,15 +30,12 @@ fi
 mkdir -p /tmp/opencode
 
 log "starting: iface=$IFACE target-ip=$TARGET_IP ra-interval=$RA_INTERVAL attempts=$ATTEMPTS loop=$LOOP forever=$FOREVER"
-log "MOTO_BOOT_DELAY=${MOTO_BOOT_DELAY:-14} MOTO_LEVELS=${MOTO_LEVELS:-2048} MOTO_NO_KSTUFF=${MOTO_NO_KSTUFF:-1}"
-# Sanity: jailbreak-only sends MOTO_POST_ELF after verifyOk (if set).
+log "MOTO_BOOT_DELAY=${MOTO_BOOT_DELAY:-14} MOTO_LEVELS=${MOTO_LEVELS:-2048}"
 if [ -n "${MOTO_POST_ELF:-}" ]; then
-  log "MOTO_POST_ELF=$MOTO_POST_ELF (jailbreak-only, no HEN)"
+  log "MOTO_POST_ELF=$MOTO_POST_ELF (jailbreak-only)"
   if [ ! -e "$MOTO_POST_ELF" ]; then
     log "WARNING: MOTO_POST_ELF not found: $MOTO_POST_ELF"
   fi
-else
-  log "MOTO_POST_ELF empty -> fork default (HEN via /artifacts)"
 fi
 
 child=""
