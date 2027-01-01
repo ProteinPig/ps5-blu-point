@@ -278,3 +278,27 @@ Original additions of the 14.00 native GPU chain (MotoSquid release and the chan
 ## License
 
 This project is released for educational and research purposes. Use responsibly. Original additions of the 14.00 native GPU chain (this fork and the MotoSquid release it derives from) are GPL-3.0-or-later.
+
+## Docker deployment
+
+Docker files live in this repo (branch `14.00-native-gpu`): `Dockerfile`,
+`docker-compose.yml`, `entrypoint.sh`, `.env.example`, `payloads/`.
+
+```bash
+cp .env.example .env     # edit BLUPOINT_IFACE, BLUPOINT_TARGET_IP, BLUPOINT_EXTRA_ARGS
+docker compose up -d --build
+docker compose logs -f
+```
+
+- `network_mode: host` is required (ICMPv6 RA + DHCPv6 on the PS5-facing
+  Layer-2 segment, UDP 547).
+- Defaults: `BLUPOINT_FOREVER=1` (exploit.py `--forever`), `MOTO_BOOT_DELAY=12`,
+  `MOTO_LEVELS=2048,4096,8192`, `MOTO_NO_KSTUFF=1`,
+  `MOTO_POST_ELF=/payloads/pldmgr.elf` (pldmgr v0.6.7, bind-mounted),
+  `MOTO_CLEANUP_RA=1`, `MOTO_SKIP_JAILBROKEN=1`.
+- Shared LAN: add `--peer-mac <PS5 MAC> --ra-dst <PS5 link-local>
+  --ra-profile auto -v` to `BLUPOINT_EXTRA_ARGS`.
+- Update pldmgr: replace `payloads/pldmgr.elf` then `docker compose restart`
+  (bind mount, no rebuild). The filename is version-agnostic.
+- Per-boot success depends on the boot's free-list-tail heap layout
+  (`no usable tail` → clean stop); retry with another PS5 boot.
