@@ -93,6 +93,9 @@ services:
       # minimum time from the first Solicit (0 = disabled).
       MOTO_PAYLOAD_START_DELAY: ${MOTO_PAYLOAD_START_DELAY:-0}
       MOTO_PAYLOAD_MIN_TOTAL: ${MOTO_PAYLOAD_MIN_TOTAL:-0}
+      # 1 = cold-boot gate: after a failed attempt wait for the PS5 to be
+      # power-cycled (offline -> online) before injecting again.
+      MOTO_COLD_BOOT: ${MOTO_COLD_BOOT:-1}
       TZ: ${TZ:-Asia/Shanghai}
 
     ulimits:

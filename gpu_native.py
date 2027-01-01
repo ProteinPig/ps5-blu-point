@@ -1005,6 +1005,8 @@ def classify_socket_life(nbytes, elapsed, timeout, tol=0.35):
 # R11bq: run_growth_full catches transport exceptions internally; expose the
 # verdict here so exploit.py can override life_state after the call returns.
 LAST_TRANSPORT_VERDICT = None
+# Result of the last run_growth_full: True if post_ok && verifyOk && jxOk.
+LAST_GROW_OK = None
 
 
 def classify_send_exception(exc):
@@ -6127,8 +6129,9 @@ def run_uma_full(conn, N, LC, LK, BUF_ADDR, recv_n, ps5_ip=None):
 
 def run_growth_full(conn, N, LC, LK, BUF_ADDR, recv_n, ps5_ip=None):
     """Experimental: R0-R2 + donor free + escalating fd-table growth retries."""
-    global LAST_TRANSPORT_VERDICT
+    global LAST_TRANSPORT_VERDICT, LAST_GROW_OK
     LAST_TRANSPORT_VERDICT = None
+    LAST_GROW_OK = False
     p = GpuPort(conn, N, LC, LK, BUF_ADDR, recv_n)
     if not p.init_session():
         return
@@ -6260,3 +6263,9 @@ def run_growth_full(conn, N, LC, LK, BUF_ADDR, recv_n, ps5_ip=None):
                 LAST_TRANSPORT_VERDICT = v
                 print(f'    grow full: transport verdict: {v}')
             print(f'    grow full: halt send failed: {e}')
+
+    # Cold-boot gate signal: did this attempt reach verifyOk && jxOk?
+    try:
+        LAST_GROW_OK = bool(post_ok and p.q.get('verifyOk') and p.q.get('jxOk'))
+    except Exception:
+        LAST_GROW_OK = False

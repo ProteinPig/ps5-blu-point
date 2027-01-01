@@ -334,6 +334,19 @@ These come from Gl0ttis/ps5-blu-point `main` (post-split) and apply to the
   `payload_start_delay` (20) / `payload_min_total` (15) so pldmgr's autoload
   is not started while the console is still at the login screen.
 
+### Cold-boot gate (openwrt-ps5blu)
+
+- `MOTO_COLD_BOOT=1` (default) — in `--forever` mode, after a failed attempt
+  write `/tmp/blupoint/needs_cold_boot.json` and stop injecting until the PS5
+  has been power-cycled (ping offline → online), then clear the marker and
+  resume.
+  - growth-stage failure (`gpu_native.LAST_GROW_OK` false, i.e. verifyOk/jxOk
+    false) → gate immediately (stage `grow`)
+  - 2 consecutive early-stage failures (ASLR/GOT leak) → gate (stage `early`)
+  - a success resets the failure counter
+  - manual clear: `docker exec blupoint rm /tmp/blupoint/needs_cold_boot.json`
+  - `MOTO_COLD_BOOT=0` disables the gate
+
 ## Docker deployment
 
 Docker files live in this repo (branch `14.00-native-gpu`): `Dockerfile`,
