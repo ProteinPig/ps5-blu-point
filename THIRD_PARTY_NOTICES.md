@@ -47,16 +47,6 @@ native-GPU chain comes from
     are adapted from this project's `poc.py` / `daemon.py`.
   - **License:** GPL-3.0-only — text in `licenses/openwrt-ps5blu-LICENSE`
     (see also its `NOTICE.md`).
-- **mja00/kstuff-ng** (GPL-3.0) and **aniketoshen 2.1** (GPL-3.0) — credited
-  in the README; **not shipped** in this repository (jailbreak-only mode sends
-  pldmgr instead of HEN; kstuff is only loaded by pldmgr from the PS5 disk).
-
-## Looked at, no code used
-
-- **mastersword64/ps5-blu-wob-point** — no license file; README says released
-  for educational/research purposes. Not used.
-- **BreadJS/elnino** — GPL-3.0. Not used.
-
 ## Our changes
 
 Original additions by proteinpig (`--ra-dst`, `MOTO_POST_ELF` jailbreak-only
