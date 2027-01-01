@@ -1,6 +1,6 @@
 # 移植追踪 Checklist — proteinpig/ps5-blu-point `14.00-native-gpu`
 
-Updated: 2027-01-01 · HEAD `v0.3.0`
+Updated: 2027-01-01 · HEAD `v0.4.0`
 
 Legend: ✅ done · ⬜ todo · ⚠️ partial · ❌ n/a
 
@@ -44,8 +44,8 @@ d17b3d1 等 —— **不移植**，只与 ≤13.60 Relapse 相关。）
 - ✅ `--ra-profile`（v0.1.0）
 - ✅ `send_ra_cleanup` / `MOTO_CLEANUP_RA`（v0.1.0）
 - ✅ `--target-mac` + `--transport raw`（AF_PACKET `RawDhcp6Socket`，v0.3.0）
-- ⬜ 待机监控 standby（8084/9021 端口轮询）
-- ⬜ 自动发送 ELF 时序 `payload_start_delay` / `payload_min_total`
+- ✅ 待机监控 standby（8084/9021 端口轮询，v0.4.0）
+- ✅ 自动发送 ELF 时序 `payload_start_delay` / `payload_min_total`（v0.4.0）
 - ⬜ 冷启动门禁 `needs_cold_boot`
 - ⬜ DDP 待机检测（UDP 9302, `ddp_gate`）
 - ⬜ 预检 / 诊断包（可选）
@@ -56,8 +56,8 @@ d17b3d1 等 —— **不移植**，只与 ≤13.60 Relapse 相关。）
 | 现有 | 替代者 | 状态 |
 |---|---|---|
 | `--peer-mac` | `--target-mac` + `--transport raw` | ✅ 已移植（v0.3.0）；`--peer-mac` 保留但可不再用 |
-| `MOTO_SKIP_JAILBROKEN` | 待机监控 standby | ⬜ 待移植 |
-| `MOTO_POST_ELF`（简单版） | `--send` + payload 时序 | ⚠️ `--send` 已有；时序待移植 |
+| `MOTO_SKIP_JAILBROKEN` | 待机监控 standby | ✅ 已移植（v0.4.0）；保留为第二道检查 |
+| `MOTO_POST_ELF`（简单版） | `--send` + payload 时序 | ✅ 时序 v0.4.0 |
 | `--ra-dst` | 无（openwrt 的 RA 是 multicast） | 保留 |
 | `MOTO_BOOT_DELAY` | 无（openwrt 无 on-boot 过滤） | 保留 |
 
@@ -72,7 +72,7 @@ d17b3d1 等 —— **不移植**，只与 ≤13.60 Relapse 相关。）
 ## 6. 剩余移植顺序
 
 1. ~~`--target-mac` + `--transport raw`~~ ✅ v0.3.0
-2. 待机监控 + 自动发送 ELF 时序 → 替代 `MOTO_SKIP_JAILBROKEN` / 增强 `MOTO_POST_ELF`
+2. ~~待机监控 + 自动发送 ELF 时序~~ ✅ v0.4.0
 3. 冷启动门禁 `needs_cold_boot`
 4. DDP 待机检测
 5. 预检 / 诊断（可选）

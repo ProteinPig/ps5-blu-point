@@ -318,6 +318,22 @@ These come from Gl0ttis/ps5-blu-point `main` (post-split) and apply to the
   interface, so it stops receiving stray DHCPv6 from other NICs (matches the RA
   raw socket).
 
+### Standby monitor and payload timing (openwrt-ps5blu)
+
+- `MOTO_STANDBY=1` (default) — in `--forever` mode, before each attempt probe
+  pldmgr (8084) / elfldr (9021) with a plain TCP connect: if either is open
+  the PS5 is already jailbroken → print `[standby]`, sleep `MOTO_STANDBY_POLL`
+  (default 5 s) and do **not** send RA/DHCPv6 or re-inject. When the ports
+  close again (PS5 reboot) injection resumes. If already jailbroken at
+  startup, the initial RA is skipped too. `MOTO_STANDBY=0` restores the old
+  behaviour (always `_run_once`; `MOTO_SKIP_JAILBROKEN` remains a second check
+  on the Solicit path).
+- `MOTO_PAYLOAD_START_DELAY` / `MOTO_PAYLOAD_MIN_TOTAL` (default 0 = off) —
+  before sending the post-jailbreak ELF: wait `max(start_delay,
+  min_total − elapsed_since_first_solicit)`. Mirrors openwrt's
+  `payload_start_delay` (20) / `payload_min_total` (15) so pldmgr's autoload
+  is not started while the console is still at the login screen.
+
 ## Docker deployment
 
 Docker files live in this repo (branch `14.00-native-gpu`): `Dockerfile`,

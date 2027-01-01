@@ -5614,6 +5614,30 @@ def send_payloads(ps5_ip, elf_paths, wait=30.0, log=print, port=9021):
     return ok
 
 
+def _payload_wait_seconds():
+    """Post-exploit wait (openwrt-ps5blu payload_start_delay/payload_min_total).
+
+    payload_start_delay = extra wait after verifyOk before sending the ELF.
+    payload_min_total   = minimum time from the first Solicit to the ELF send
+                          (EXPLOIT_T0 is set by exploit.py before
+                          run_growth_full).  Defaults are 0 (disabled) so the
+                          existing behaviour is unchanged unless set.
+    """
+    try:
+        start = float(os.environ.get('MOTO_PAYLOAD_START_DELAY', '0') or 0)
+    except Exception:
+        start = 0.0
+    try:
+        mint = float(os.environ.get('MOTO_PAYLOAD_MIN_TOTAL', '0') or 0)
+    except Exception:
+        mint = 0.0
+    if mint <= 0:
+        return max(0.0, start)
+    t0 = globals().get('EXPLOIT_T0')
+    elapsed = max(0.0, time.time() - t0) if t0 else 0.0
+    return max(start, mint - elapsed)
+
+
 def auto_send_hen(ps5_ip, artifacts_dir='/artifacts', log=print,
                   proc_names=None, proc_count=None):
     """Send kstuff + AniketosHEN 2.1 bootstrapper to socksrv :9021.
@@ -6149,6 +6173,14 @@ def run_growth_full(conn, N, LC, LK, BUF_ADDR, recv_n, ps5_ip=None):
     # R11cf: sin espera pre-call; payload call inmediato y early-LNC retry
     # dentro de auto_send_hen.  Aqui NO se re-invoca main (moto-93b).
     # R11bl: only auto-HEN after post phases completed; skip on aborted/dead console.
+    # payload timing (openwrt-ps5blu): give the console time to settle/login
+    # before the post-jailbreak ELF is sent (MOTO_PAYLOAD_START_DELAY /
+    # MOTO_PAYLOAD_MIN_TOTAL).  Defaults 0 = disabled.
+    if post_ok and p.q.get('verifyOk') and p.q.get('jxOk'):
+        _pw = _payload_wait_seconds()
+        if _pw > 0:
+            print(f'    payload wait: {_pw:.1f}s before sending ELF ...')
+            time.sleep(_pw)
     hen_ok = False
     post_elf_ok = False
     post_elf = (os.environ.get('MOTO_POST_ELF') or '').strip()

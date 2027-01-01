@@ -85,6 +85,14 @@ services:
       MOTO_SKIP_JAILBROKEN: ${MOTO_SKIP_JAILBROKEN:-1}
       # 1 = after verifyOk withdraw the RA we advertised (cleanup-ra)
       MOTO_CLEANUP_RA: ${MOTO_CLEANUP_RA:-1}
+      # standby monitor (openwrt-ps5blu): while 8084/9021 are open (already
+      # jailbroken) don't send RA/DHCPv6 and don't re-inject.
+      MOTO_STANDBY: ${MOTO_STANDBY:-1}
+      MOTO_STANDBY_POLL: ${MOTO_STANDBY_POLL:-5}
+      # payload timing: wait after verifyOk (start delay) and enforce a
+      # minimum time from the first Solicit (0 = disabled).
+      MOTO_PAYLOAD_START_DELAY: ${MOTO_PAYLOAD_START_DELAY:-0}
+      MOTO_PAYLOAD_MIN_TOTAL: ${MOTO_PAYLOAD_MIN_TOTAL:-0}
       TZ: ${TZ:-Asia/Shanghai}
 
     ulimits:
