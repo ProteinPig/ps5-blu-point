@@ -73,6 +73,7 @@ services:
       # (TCP 9021) instead of the HEN bootstrapper. Empty = fork default (HEN).
       MOTO_POST_ELF: ${MOTO_POST_ELF:-/payloads/pldmgr.elf}
       MOTO_POST_ELF_WAIT: ${MOTO_POST_ELF_WAIT:-30}
+      MOTO_POST_ELF_WAIT_PORT: ${MOTO_POST_ELF_WAIT_PORT:-25}
 
       # Fork on-boot / tuning knobs (see fork README).
       MOTO_BOOT_DELAY: ${MOTO_BOOT_DELAY:-14}
