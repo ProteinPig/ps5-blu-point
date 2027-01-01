@@ -10,7 +10,6 @@ __pycache__/
 memory/
 scratch/
 tools/
-payloads/
 docs/
 tests/
 chains/

@@ -18,8 +18,11 @@ https://github.com/user-attachments/assets/3fa6a87e-b61e-4d9c-bab6-b09c4fc2942c
 
 Fork of [christiangildev/ps5-blu-point](https://github.com/christiangildev/ps5-blu-point)
 `main` @ `725a71b`, focused on the **14.00 native-GPU jailbreak chain** and
-transport/trigger robustness. Docker deployment lives in
-[proteinpig/ps5-blu-point-docker](https://github.com/proteinpig/ps5-blu-point-docker).
+transport/trigger robustness.
+
+Docker deployment lives in this same repo (branch `14.00-native-gpu`):
+`Dockerfile`, `docker-compose.yml`, `entrypoint.sh`, `.env.example`,
+`payloads/` — `cp .env.example .env && docker compose up -d --build`.
 
 ### Post-jailbreak ELF injection (jailbreak-only, no HEN)
 
