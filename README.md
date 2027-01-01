@@ -347,6 +347,18 @@ These come from Gl0ttis/ps5-blu-point `main` (post-split) and apply to the
   - manual clear: `docker exec blupoint rm /tmp/blupoint/needs_cold_boot.json`
   - `MOTO_COLD_BOOT=0` disables the gate
 
+### DDP standby gate (openwrt-ps5blu, optional)
+
+- `MOTO_DDP_GATE=1` (default 0 = off, same as openwrt) — in `--forever` mode,
+  when standby monitoring is enabled and 8084/9021 are closed, query the PS5
+  device-discovery protocol (DDP, UDP 9302, read-only `SRCH`):
+  - `HTTP 620 Server Standby` → console in rest mode → pause injection
+  - short non-HTTP reply (e.g. `70 d8 13`) → not-ready screen → pause
+  - `HTTP 200 Ok` → awake → proceed
+  - no reply → `unknown` → fall back to the legacy port/ping check
+  - after leaving rest mode, a 10 s wake-settle window re-checks ports every
+    2 s before injecting
+
 ## Docker deployment
 
 Docker files live in this repo (branch `14.00-native-gpu`): `Dockerfile`,

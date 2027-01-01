@@ -96,6 +96,9 @@ services:
       # 1 = cold-boot gate: after a failed attempt wait for the PS5 to be
       # power-cycled (offline -> online) before injecting again.
       MOTO_COLD_BOOT: ${MOTO_COLD_BOOT:-1}
+      # 1 = DDP standby gate (UDP 9302): while the PS5 answers 620 Server
+      # Standby / not_ready, do not inject.  Default 0 (off, openwrt default).
+      MOTO_DDP_GATE: ${MOTO_DDP_GATE:-0}
       TZ: ${TZ:-Asia/Shanghai}
 
     ulimits:
