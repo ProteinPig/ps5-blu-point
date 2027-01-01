@@ -277,7 +277,19 @@ Original additions of the 14.00 native GPU chain (MotoSquid release and the chan
 
 ## License
 
-This project is released for educational and research purposes. Use responsibly. Original additions of the 14.00 native GPU chain (this fork and the MotoSquid release it derives from) are GPL-3.0-or-later.
+See [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
+- Original additions of the 14.00 native GPU chain (this fork and the
+  MotoSquid release it derives from) are **GPL-3.0-or-later**. The
+  `--ra-profile` / `send_ra_cleanup` additions are adapted from
+  ssfly33/openwrt-ps5blu (GPL-3.0-only), so the combined fork additions are
+  effectively **GPL-3.0**.
+- Upstream `ps5-blu-point` (Gl0ttis) has no explicit LICENSE file; its README
+  says "released for educational and research purposes". We do not relicense
+  upstream code.
+- Bundled third-party binaries: `probe757_payload.elf` / `external/elfldr-ps5.elf`
+  (elfldr, GPL-3.0-or-later), `payloads/pldmgr.elf` (GPL-3.0). License texts
+  and the pldmgr source archive are in [`licenses/`](licenses/).
 
 ## Docker deployment
 
