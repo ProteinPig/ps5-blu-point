@@ -33,8 +33,7 @@ Docker deployment lives in this same repo (branch `14.00-native-gpu`):
 ### Post-jailbreak ELF injection (jailbreak-only, no HEN)
 
 - `MOTO_POST_ELF=/path/to/elf` — after `verifyOk` + `jxOk` (and post phases),
-  send this ELF to the elfldr socksrv (TCP 9021) instead of the HEN
-  bootstrapper (`auto_send_hen` is skipped). `MOTO_POST_ELF_WAIT` (default 30)
+  send this ELF to the elfldr socksrv (TCP 9021). `MOTO_POST_ELF_WAIT` (default 30)
   is the stdout read timeout; `MOTO_POST_ELF_WAIT_PORT` (default 25) is how
   long to wait for 9021 to accept.
 - The R11ck event-loop restart now also runs in jailbreak-only mode
@@ -51,10 +50,6 @@ Docker deployment lives in this same repo (branch `14.00-native-gpu`):
 - `poc.send_ra_cleanup(rounds=3)` + env `MOTO_CLEANUP_RA=1` — after a
   successful jailbreak (after the R11ck restart), withdraw the advertised RA
   (M=0 O=0 lifetime 0, prefix lifetime 0).
-- `MOTO_SKIP_JAILBROKEN` (default 1) — before answering a Solicit, check
-  whether 9021 is open (already jailbroken) and skip. Now applies in both
-  single and `--forever` mode (was `--forever` only).
-
 - `--target-mac <MAC>` + `--transport {auto,udp,raw}` — AF_PACKET raw L2
   DHCPv6 transport (`RawDhcp6Socket`, ported from openwrt-ps5blu). `auto`
   uses raw when `--target-mac` is set. Filters inbound frames by source MAC
@@ -136,70 +131,34 @@ When the PS5 performs "Test Internet Connection" (or boots with networking enabl
 
 | File | Purpose |
 |------|---------|
-| `vuln_test.py` | Firmware-independent vulnerability tester — confirms OOB read and DNS overflow, no offsets needed |
-| `poc.py` | Proof-of-concept RCE — displays an attacker-controlled notification on the PS5 screen |
-| `exploit.py` | Full exploit chain — ASLR bypass, GOT leak, ROP, TCP pivot, KASLR leak, kernel exploit, jailbreak; on 14.00 also the delayed-HIT filter (`MOTO_BOOT_DELAY`) |
-| `gpu_native.py` | Native GPU chain for 14.00 (`--native-gpu-growth`): file-table growth (2048/4096/8192), live fd-table swap, ARW, payload call, post-call boot gate and auto-HEN (AniketosHEN 2.1, no kstuff) |
-| `offsets.py` | Firmware-specific offsets for libSceNet, libSceLibcInternal, libkernel_sys, and kernel (57 versions) |
-| `rop.py` | ROP chain builder with firmware-aware gadget selection (`set_r8`, `set_args`, `pop_rdx` fallbacks) |
-| `kaslr_leak.py` | KASLR leak payload (route socket trick) |
-| `chains/` | Relapse kernel exploit (AIO multi-wait UAF, sysctl R/W, priv esc, direct elfldr load via JIT ELF parser) |
-| `tools/verify.py` | Unified offset verification: NID resolution, byte patterns, chain structure, Unicorn emulation |
-| `tools/replay_chain.py` | ROP chain replay in Unicorn with GOT resolution, syscall hooks, and fd tracking |
-| `external/` | [elfldr](https://github.com/ps5-payload-dev/elfldr) ELF loader, post-escalation shellcode |
+| `exploit.py` | 14.00 exploit chain — ASLR bypass, GOT leak, ROP, TCP pivot, native-GPU fd-table growth, `--ra-dst`/`--ra-profile`, standby / cold-boot / DDP gates |
+| `gpu_native.py` | 14.00 native GPU chain (`--native-gpu-growth`): file-table growth (2048/4096/8192), live fd-table swap, ARW, payload call, R11ck repair, `MOTO_POST_ELF` / `--send` injection, payload timing |
+| `poc.py` | DHCPv6 primitives: `create_socket`, `send_ra`, `wait_msg`, `RawDhcp6Socket` (AF_PACKET target-MAC), `send_ra_cleanup` |
+| `offsets.py` | Firmware-specific offsets for libSceNet, libSceLibcInternal, libkernel_sys, and kernel |
+| `rop.py` | ROP chain builder with firmware-aware gadget selection |
+| `preflight.py` | No-injection health check (`--json` / `--diag` sanitized bundle) |
+| `probe757_payload.elf` | [elfldr](https://github.com/ps5-payload-dev/elfldr) v0.28 — opens the elfldr socksrv on TCP 9021 |
+| `payloads/pldmgr.elf` | PS5 Payload Manager v0.6.7 (web UI on 8084), sent by `MOTO_POST_ELF` |
 
 ## Usage
 
 All tools require root/admin for raw socket access. On Linux, use `sudo`. On Windows, run from an admin PowerShell and install [Scapy](https://scapy.readthedocs.io/) + [Npcap](https://npcap.com/) for Router Advertisement support.
 
-### Vulnerability Test (any firmware)
+### Full Exploit (14.00, jailbreak-only)
 
-Confirms whether the OOB read and DNS stack overflow exist. No offsets needed.
-
-```bash
-# Linux
-sudo python3 vuln_test.py --iface eth0
-
-# Windows (admin PowerShell)
-python vuln_test.py --ifindex 2
-
-# Test OOB leak only (non-destructive)
-sudo python3 vuln_test.py --iface eth0 --test oob
-
-# Test DNS overflow only (crashes the PS5 network stack)
-sudo python3 vuln_test.py --iface eth0 --test overflow
-```
-
-Then trigger **"Test Internet Connection"** on the PS5.
-
-### Proof-of-Concept RCE
-
-Displays an attacker-controlled notification on the PS5 screen.
+Runs the 14.00 native-GPU chain: ASLR bypass, GOT leak, ROP TCP pivot,
+fd-table growth, ARW, payload call, R11ck repair, then `MOTO_POST_ELF`
+(pldmgr) injection.
 
 ```bash
-# Linux (defaults to 13.20, or specify firmware)
-sudo python3 poc.py --iface eth0
-sudo python3 poc.py --iface eth0 --firmware 12.70
-
-# Windows (admin PowerShell)
-python poc.py --ifindex 2
-```
-
-Then trigger **"Test Internet Connection"** on the PS5.
-
-### Full Exploit
-
-Runs the complete chain: ASLR bypass, code execution, KASLR leak, kernel privilege escalation, jailbreak payload delivery.
-
-```bash
-# Linux (defaults to 13.20, specify --firmware for others)
-sudo python3 exploit.py --iface eth0 --payload relapse
-
-# Specify firmware explicitly
-sudo python3 exploit.py --iface eth0 --firmware 9.00
+# Linux (recommended: use the docker-compose deployment)
+sudo python3 exploit.py --iface eth0 --firmware 14.00 --native-gpu-growth \
+  --target-ip 10.77.0.2 --ra-interval 1 --forever \
+  --target-mac 68:28:6c:10:4a:b7 --ra-dst fe80::6a28:6cff:fe10:4ab7 \
+  --ra-profile auto -v
 
 # Dry run (stop after GOT leak, print library bases)
-sudo python3 exploit.py --iface eth0 --dry-run
+sudo python3 exploit.py --iface eth0 --firmware 14.00 --native-gpu-growth --dry-run
 
 # Forever mode — persistent server, jailbreaks any PS5 that connects
 sudo python3 exploit.py --iface eth0 --forever
@@ -211,37 +170,60 @@ Then trigger **"Test Internet Connection"** on the PS5. The exploit completes in
 
 `--forever` runs a persistent DHCPv6 server that stays up and jailbreaks any PS5 that sends a Solicit. Each PS5's TCP exploit phase runs in a background thread so the server can handle multiple consoles simultaneously. If a PS5 is already jailbroken (elfldr's port 9021 is open), it's skipped. Press Ctrl+C to stop.
 
-### Firmware 14.00 — full chain to HEN (on boot)
+### Firmware 14.00 — jailbreak-only (on boot)
 
-Relapse is patched on 14.00. With `--native-gpu-growth` the exploit uses an alternative chain instead: ARW over the native GPU driver, fd-table growth (2048 → 4096 → 8192) with a live fd-table swap, a single payload call, and auto-HEN (`aniketoshen-1400/bootstrapper.elf`, **no kstuff** by default).
+Relapse is patched on 14.00, so the kernel step is the native GPU fd-table
+growth chain (`--native-gpu-growth`: 2048 → 4096 → 8192) with a live fd-table
+swap, a single payload call, and (optionally) R11ck network repair. This fork
+is **jailbreak-only**: after `verifyOk` it sends `MOTO_POST_ELF` (default
+`/payloads/pldmgr.elf` = PS5 Payload Manager v0.6.7) to the elfldr socksrv on
+TCP 9021 — **no HEN, no kstuff, no `/artifacts`**.
 
-The console has to be caught **on boot**: after a restart it performs its network self-test and sends DHCPv6 Solicit bursts; the exploit ignores the first bursts and answers the first one at least `MOTO_BOOT_DELAY` seconds after the first Solicit, so the system is matured (LNC/IPMI ready) when the HEN is loaded.
+The console has to be caught **on boot**: after a restart it sends DHCPv6
+Solicit bursts; the exploit ignores the first bursts and answers the first one
+at least `MOTO_BOOT_DELAY` seconds after the first Solicit, so the system is
+matured (LNC/IPMI ready) when the payload is sent.
 
 ```bash
-# Linux
+# Linux (or use the docker deployment: cp .env.example .env && docker compose up -d --build)
 sudo MOTO_BOOT_DELAY=12 MOTO_LEVELS=2048,4096,8192 \
+  MOTO_POST_ELF=/payloads/pldmgr.elf \
   python3 exploit.py --iface eth0 --target-ip 10.77.0.2 --firmware 14.00 \
-  --native-gpu-growth --ra-interval 1
+  --native-gpu-growth --ra-interval 1 \
+  --target-mac 68:28:6c:10:4a:b7 --ra-dst fe80::6a28:6cff:fe10:4ab7 \
+  --ra-profile auto
 ```
 
-```powershell
-# Windows (admin PowerShell)
-$env:MOTO_BOOT_DELAY='12'; $env:MOTO_LEVELS='2048,4096,8192'
-python exploit.py --ifindex 2 --target-ip 10.77.0.2 --firmware 14.00 --native-gpu-growth --ra-interval 1
-```
+Then restart the PS5 and trigger **"Test Internet Connection"** during the boot
+(or let the boot self-test run). What happens:
 
-Then restart the PS5 and trigger **"Test Internet Connection"** during the boot (or let the boot self-test run). What happens:
+1. The first Solicit bursts are ignored; the first Solicit ≥ `MOTO_BOOT_DELAY`
+   seconds after the first one is answered (`Solicit contestado`) → OOB leak
+   (ASLR bypass).
+2. The fd-table growth ladder in `MOTO_LEVELS` is tried in order (2048 → 4096 →
+   8192) and the live table is swapped to fresh `/dev/zero` descriptors. A
+   **free-list tail** is needed to hijack an fd table; the first level with a
+   usable tail is used for the ARW injection.
+3. If **no level** yields a usable tail (`liveFps=0` / no tail), the exploit
+   stops cleanly (console stays alive) — power-cycle and retry.
+4. With a tail: early probe hit → ARW → payload call → post phases
+   (`verifyOk`/`jxOk`) → `MOTO_POST_ELF` sent to `:9021` →
+   `getAppStatus: LNC_ISOK::0x80940004` → payload manager running
+   (`[PLDMGR] Server is running` on TCP 8084).
+5. **Network repair** (R11ck): a ROP stage closes the old Addrconfig6 fds,
+   clears flag `0x65268` and re-runs libSceNet's lazy init, acknowledged with
+   `event-loop restart ack … OK`. Then (`MOTO_CLEANUP_RA=1`) the advertised RA
+   is withdrawn (`Sent 3 withdraw RA(s)`).
 
-1. The first `Solicit` bursts are ignored; the first Solicit ≥ `MOTO_BOOT_DELAY` seconds after the first one is answered (`Solicit contestado`) → OOB leak (ASLR bypass).
-2. The fd-table growth ladder in `MOTO_LEVELS` is tried in order (2048 → 4096 → 8192) and the live table is swapped to fresh `/dev/zero` descriptors. A **free-list tail** is needed to hijack an fd table; the first level with a usable tail is used for the ARW injection.
-3. If **no level** yields a usable tail (`liveFps=0` / no tail), the exploit stops cleanly (`SIN-COLA`, console stays alive) — power-cycle and retry.
-4. With a tail: early probe hit → ARW → payload call (post-call boot gate; if the boot is not mature the HEN is not sent) → bootstrapper sent once to `:9021` → `getAppStatus: LNC_ISOK::0x80940004` → `HEN_LIVE shellui:true`. When the HEN daemon is up but shellui is still false, the exploit sends `shellui-toolbox.elf` (`<artifacts>/shellui-reset/`) automatically.
-5. **Post-HEN network repair** (R11ck): the exploit only damages libSceNet's timer list; the compact repair zeroes just `timer_mgr` (not the whole `SceNetAddrconfig6` block), and right after the payload call clears the `liveCred` bit that made the kernel `socketex` gate return ENOSYS for pid 57. After `HEN_LIVE` a ROP stage closes the old Addrconfig6 fds (sockets via `0x44A0`, epoll via `0x44E0`), clears flag `0x65268` and re-runs libSceNet's lazy init `0x20560(edi=-1, rsi=rdx=0, ecx=0x1000, r8d=0x2bc)`, acknowledged with `event-loop restart ack … OK` (`fd>0 x3`, `tid`, `buf`, `flags=0x1`). With this, changing network settings / running **Test Internet Connection** after HEN works (no `NW-102319-6`, no "Espera un momento…"/"connect a LAN cable").
+- **Tuning**: `MOTO_BOOT_DELAY` (default 14 s; 12 s measured best) ·
+  `MOTO_LEVELS` (default `2048,4096,8192`) · `MOTO_STANDBY=1` (8084/9021 open →
+  don't re-inject) · `MOTO_COLD_BOOT=1` (after a failed attempt, wait for a PS5
+  power cycle) · `MOTO_DDP_GATE=0` (optional UDP 9302 standby detection) ·
+  `MOTO_PAYLOAD_START_DELAY` / `MOTO_PAYLOAD_MIN_TOTAL` (post-verifyOk wait).
+- **Tip**: do not stream Remote Play during the boot — an active RP session
+  lowers the chance of finding a free-list tail (1/9 vs 9/10 measured).
 
-- **Expected**: `HEN_LIVE shellui:true` in ~10–20 s after the hit (up to ~60 s when a toolbox reset is needed). A full power cycle is recommended between runs.
-- **Artifacts**: `aniketoshen-1400/bootstrapper.elf` (and `shellui-reset/shellui-toolbox.elf`) under the artifacts directory — `/artifacts` (Linux) or `E:\artifacts` on Windows (drive-relative `/artifacts` paths).
-- **Tuning**: `MOTO_BOOT_DELAY` (default 14 s; 12 s measured best for a fast HEN on boot) · `MOTO_LEVELS` (default `2048`; set `2048,4096,8192` for the full ladder) · `MOTO_HEN_EARLY_LNC_RETRY=1` (optional, default off: resend the bootstrapper while LNC is not ready; only helps if `:9021` is still accepting) · `MOTO_NO_KSTUFF=0` (also load kstuff) · `MOTO_SAVEDUMP=1` (save the growth dumps).
-- **Tip**: do not stream Remote Play during the boot — an active RP session lowers the chance of finding a free-list tail (1/9 vs 9/10 HEN_LIVE measured).
+### Finding Your Interface (Windows)
 
 ### Finding Your Interface (Windows)
 
@@ -283,9 +265,6 @@ The full exploit completes in a single DHCPv6 exchange:
 
 - [MotoSquid/PS5-14.00-BluPoint-Native-GPU](https://github.com/MotoSquid/PS5-14.00-BluPoint-Native-GPU) — 14.00 native GPU/fd-table kernel chain (`--native-gpu-growth`), write-up, evidence and `probe757_payload.elf`. The 14.00 chain in this fork derives from its `patches/blupoint-14.00-native-gpu-v1.patch` (base `87255d2`), plus the on-boot/robustness changes documented above.
 - PS5 Kraken / Inkjet / probe757 research (MotoSquid and contributors) — origin of the 14.00 GPU/PTE/fd-table stage; `probe757_payload.elf` is stock elfldr-v0.28.elf from the [ps5-payload-dev/elfldr](https://github.com/ps5-payload-dev/elfldr) lineage (GPL-3.0-or-later).
-- [AniketosHEN 2.1](https://github.com/Andrew-dll/AniketosHEN_2.0) (`aniketoshen-1400/bootstrapper.elf`) — HEN payload (GPL-3.0); 14.00 port from the Kraken artifacts.
-- [kstuff-ng](https://github.com/mja00/kstuff-ng) (`kstuff-ng-14.00-notf-fpkgp2-p3.elf`, optional — only loaded with `MOTO_NO_KSTUFF=0`) — credits EchoStretch, Drakmor, Pharaoh2k, ArkSama, Fuuko, mja00 (GPL-3.0).
-- `shellui-toolbox.elf` — optional ShellUI reset/reinject helper from the Kraken artifacts.
 
 Original additions of the 14.00 native GPU chain (MotoSquid release and the changes in this fork) are licensed **GPL-3.0-or-later**; third-party components keep their own licenses. Upstream `ps5-blu-point` has no explicit license file.
 
@@ -332,8 +311,7 @@ These come from Gl0ttis/ps5-blu-point `main` (post-split) and apply to the
   (default 5 s) and do **not** send RA/DHCPv6 or re-inject. When the ports
   close again (PS5 reboot) injection resumes. If already jailbroken at
   startup, the initial RA is skipped too. `MOTO_STANDBY=0` restores the old
-  behaviour (always `_run_once`; `MOTO_SKIP_JAILBROKEN` remains a second check
-  on the Solicit path).
+  behaviour (always `_run_once`).
 - `MOTO_PAYLOAD_START_DELAY` / `MOTO_PAYLOAD_MIN_TOTAL` (default 0 = off) —
   before sending the post-jailbreak ELF: wait `max(start_delay,
   min_total − elapsed_since_first_solicit)`. Mirrors openwrt's
@@ -396,10 +374,10 @@ docker compose logs -f
 - `network_mode: host` is required (ICMPv6 RA + DHCPv6 on the PS5-facing
   Layer-2 segment, UDP 547).
 - Defaults: `BLUPOINT_FOREVER=1` (exploit.py `--forever`), `MOTO_BOOT_DELAY=12`,
-  `MOTO_LEVELS=2048,4096,8192`, `MOTO_NO_KSTUFF=1`,
+  `MOTO_LEVELS=2048,4096,8192`,
   `MOTO_POST_ELF=/payloads/pldmgr.elf` (pldmgr v0.6.7, bind-mounted),
-  `MOTO_CLEANUP_RA=1`, `MOTO_SKIP_JAILBROKEN=1`.
-- Shared LAN: add `--peer-mac <PS5 MAC> --ra-dst <PS5 link-local>
+  `MOTO_CLEANUP_RA=1`, `MOTO_STANDBY=1`, `MOTO_COLD_BOOT=1`.
+- Shared LAN: add `--target-mac <PS5 MAC> --ra-dst <PS5 link-local>
   --ra-profile auto -v` to `BLUPOINT_EXTRA_ARGS`.
 - Update pldmgr: replace `payloads/pldmgr.elf` then `docker compose restart`
   (bind mount, no rebuild). The filename is version-agnostic.
