@@ -1,6 +1,6 @@
 # 移植追踪 Checklist — proteinpig/ps5-blu-point `14.00-native-gpu`
 
-Updated: 2027-01-01 · HEAD `v0.6.0`
+Updated: 2027-01-01 · HEAD `v0.7.0`
 
 Legend: ✅ done · ⬜ todo · ⚠️ partial · ❌ n/a
 
@@ -48,7 +48,7 @@ d17b3d1 等 —— **不移植**，只与 ≤13.60 Relapse 相关。）
 - ✅ 自动发送 ELF 时序 `payload_start_delay` / `payload_min_total`（v0.4.0）
 - ✅ 冷启动门禁 `needs_cold_boot`（v0.5.0）
 - ✅ DDP 待机检测（UDP 9302, `ddp_gate`，v0.6.0）
-- ⬜ 预检 / 诊断包（可选）
+- ✅ 预检 / 诊断包（`preflight.py`，v0.7.0）
 - ❌ `pause_odhcpd`（Docker 里没有 odhcpd，不适用）
 
 ## 4. 会被 openwrt 特性替代的（我们现有的）
@@ -75,4 +75,4 @@ d17b3d1 等 —— **不移植**，只与 ≤13.60 Relapse 相关。）
 2. ~~待机监控 + 自动发送 ELF 时序~~ ✅ v0.4.0
 3. ~~冷启动门禁~~ ✅ v0.5.0
 4. ~~DDP 待机检测~~ ✅ v0.6.0
-5. 预检 / 诊断（可选）
+5. ~~预检 / 诊断~~ ✅ v0.7.0

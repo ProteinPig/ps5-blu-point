@@ -359,6 +359,23 @@ These come from Gl0ttis/ps5-blu-point `main` (post-split) and apply to the
   - after leaving rest mode, a 10 s wake-settle window re-checks ports every
     2 s before injecting
 
+### Preflight / diagnostics (openwrt-ps5blu, optional)
+
+`preflight.py` — a no-injection health check. Run it inside the container:
+
+```bash
+docker compose exec blupoint python3 preflight.py
+docker compose exec blupoint python3 preflight.py --json
+docker compose exec blupoint python3 preflight.py --diag /tmp/blupoint-diag.txt
+```
+
+Checks: CAP_NET_RAW, interface + IPv6 link-local, ping tool, `MOTO_POST_ELF`
+file (exists + ELF magic), target ping, ports 8084/9021, DDP state (when
+`MOTO_DDP_GATE=1`), cold-boot marker, `/tmp` writable. Exit code 0 = all OK.
+
+`--diag PATH` writes a sanitized diagnostic bundle (MACs masked) with the
+checks, `MOTO_*`/`BLUPOINT_*` env, `ip -6 addr`, neighbour table, `ip link`.
+
 ## Docker deployment
 
 Docker files live in this repo (branch `14.00-native-gpu`): `Dockerfile`,
