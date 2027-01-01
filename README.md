@@ -49,7 +49,15 @@ Docker deployment lives in this same repo (branch `14.00-native-gpu`):
   whether 9021 is open (already jailbroken) and skip. Now applies in both
   single and `--forever` mode (was `--forever` only).
 
-(The `--ra-profile` / `--cleanup-ra` ideas come from
+- `--target-mac <MAC>` + `--transport {auto,udp,raw}` — AF_PACKET raw L2
+  DHCPv6 transport (`RawDhcp6Socket`, ported from openwrt-ps5blu). `auto`
+  uses raw when `--target-mac` is set. Filters inbound frames by source MAC
+  (stronger replacement for the ClientID-based `--peer-mac`), sends/receives
+  DHCPv6 over AF_PACKET (no UDP/547 bind) and fragments the 2044-byte
+  Advertise itself. Needs NET_RAW. Default (`transport=auto`, no
+  `--target-mac`) stays on the legacy UDP/547 path.
+
+(The `--ra-profile` / `--cleanup-ra` / `--target-mac` ideas come from
 [ssfly33/openwrt-ps5blu](https://github.com/ssfly33/openwrt-ps5blu).)
 
 ### Fixes

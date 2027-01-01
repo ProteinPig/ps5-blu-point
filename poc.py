@@ -33,6 +33,8 @@ Tested on PS5 firmware 13.20.
 """
 
 import argparse
+import random
+import re
 import select
 import socket
 import struct
@@ -125,6 +127,41 @@ _ifname = None
 _scapy_iface = None
 _scopeid = None   # IPv6 scope ID for socket ops (may differ from _ifindex on Windows)
 RA_DST = 'ff02::1'   # unicast to the PS5 link-local on a shared LAN to avoid waking other hosts
+
+# L2 transport / target filtering (ported from ssfly33/openwrt-ps5blu).
+#   _transport: 'auto' | 'udp' | 'raw'
+#   _target_mac: 6-byte MAC; enables AF_PACKET raw L2 filtering when set
+_transport = 'auto'
+_target_mac = None
+
+
+def set_transport(mode):
+    global _transport
+    if mode not in ('auto', 'udp', 'raw'):
+        raise ValueError(f'invalid transport: {mode}')
+    _transport = mode
+
+
+def _normalize_mac(mac):
+    if mac is None:
+        return None
+    if isinstance(mac, (bytes, bytearray)):
+        b = bytes(mac)
+        if len(b) != 6:
+            raise ValueError('MAC must be 6 bytes')
+        return b
+    s = re.sub(r'[^0-9A-Fa-f]', '', str(mac))
+    if len(s) != 12:
+        raise ValueError(f'invalid MAC address: {mac}')
+    b = bytes.fromhex(s)
+    if b == b'\x00' * 6 or (b[0] & 1):
+        raise ValueError(f'not a unicast MAC address: {mac}')
+    return b
+
+
+def set_target_mac(mac):
+    global _target_mac
+    _target_mac = _normalize_mac(mac)
 
 
 def _resolve_scopeid_windows():
@@ -307,7 +344,206 @@ def get_mac_address():
         return _mac_cache
 
 
+class RawDhcp6Socket:
+    """AF_PACKET DHCPv6 transport with target-MAC filtering.
+
+    Ported from ssfly33/openwrt-ps5blu.  Reading raw Ethernet frames avoids
+    binding UDP/547 (so it does not conflict with a local DHCPv6 server), gives
+    us the true source MAC for filtering, and keeps every other device on the
+    LAN untouched.
+
+    The class mimics the small part of the socket API used by this module:
+    fileno(), recvmsg(bufsize, ancbufsize), sendto(data, address), close().
+    """
+
+    ETH_P_IPV6 = 0x86DD
+
+    def __init__(self, ifname, ifindex, target_mac):
+        self.ifname = ifname
+        self.ifindex = ifindex
+        self.target_mac = bytes(target_mac)
+        self.src_mac = get_mac_address()
+        self.src_ll = get_interface_ipv6()
+        if not self.src_ll:
+            raise RuntimeError(
+                f'Interface {ifname} has no IPv6 link-local address; '
+                'enable IPv6 on the interface (link-local is enough)')
+        self.sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW,
+                                  socket.htons(self.ETH_P_IPV6))
+        self.sock.bind((ifname, 0))
+        self.sock.setblocking(False)
+
+        # Make the bridge flood ff02::1:2 toward the CPU port.  This is a
+        # dummy UDP socket and does NOT bind port 547.
+        self._mcast_sock = None
+        try:
+            mc = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            mc.bind(('::', 0))
+            mreq = socket.inet_pton(socket.AF_INET6, 'ff02::1:2')
+            mreq += struct.pack('@I', ifindex)
+            mc.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, mreq)
+            self._mcast_sock = mc
+        except OSError as e:
+            vprint(f'  [SOCK] multicast listener join failed: {e}')
+
+        self.mtu = self._read_mtu(ifname)
+        vprint(f'  [SOCK] raw DHCPv6 on {ifname} (mtu={self.mtu}), '
+               f'target MAC {":".join(f"{b:02x}" for b in self.target_mac)}')
+
+    @staticmethod
+    def _read_mtu(ifname):
+        try:
+            with open(f'/sys/class/net/{ifname}/mtu') as f:
+                mtu = int(f.read().strip())
+            return max(1280, min(1500, mtu))
+        except Exception:
+            return 1500
+
+    def fileno(self):
+        return self.sock.fileno()
+
+    def close(self):
+        try:
+            self.sock.close()
+        finally:
+            if self._mcast_sock is not None:
+                self._mcast_sock.close()
+
+    @staticmethod
+    def _checksum(data):
+        if len(data) & 1:
+            data += b'\x00'
+        total = 0
+        for i in range(0, len(data), 2):
+            total += (data[i] << 8) | data[i + 1]
+        while total >> 16:
+            total = (total & 0xffff) + (total >> 16)
+        return (~total) & 0xffff
+
+    def _build_frames(self, data, dst):
+        dst = dst.split('%')[0] if '%' in dst else dst
+        src_b = socket.inet_pton(socket.AF_INET6, self.src_ll)
+        dst_b = socket.inet_pton(socket.AF_INET6, dst)
+        if dst_b[0] == 0xff:
+            dst_mac = b'\x33\x33' + dst_b[12:16]
+        else:
+            dst_mac = self.target_mac
+        ether = dst_mac + self.src_mac + struct.pack('!H', self.ETH_P_IPV6)
+
+        udp_len = 8 + len(data)
+        if udp_len > 0xffff:
+            raise OSError('DHCPv6 message too large')
+        udp_hdr = struct.pack('!HHHH', DHCP6_SERVER_PORT, DHCP6_CLIENT_PORT,
+                              udp_len, 0)
+        pseudo = (src_b + dst_b + struct.pack('!I', udp_len) +
+                  b'\x00\x00\x00' + bytes([17]))
+        csum = self._checksum(pseudo + udp_hdr + data)
+        if csum == 0:
+            csum = 0xffff
+        udp = struct.pack('!HHHH', DHCP6_SERVER_PORT, DHCP6_CLIENT_PORT,
+                          udp_len, csum) + data
+
+        frames = []
+        if len(udp) <= self.mtu - 40:
+            ip6 = struct.pack('!IHBB', 0x60000000, len(udp), 17, 64) + src_b + dst_b
+            frames.append(ether + ip6 + udp)
+            return frames
+
+        # An AF_PACKET frame bypasses the kernel's IPv6 fragmentation, so
+        # split the UDP datagram ourselves (the 2044-byte Advertise needs it).
+        max_frag = ((self.mtu - 40 - 8) // 8) * 8
+        if max_frag < 8:
+            raise OSError('interface MTU too small for IPv6')
+        ident = random.getrandbits(32)
+        off = 0
+        while off < len(udp):
+            chunk = udp[off:off + max_frag]
+            more = off + len(chunk) < len(udp)
+            frag = struct.pack('!BBHI', 17, 0,
+                               (off & 0xfff8) | (1 if more else 0), ident)
+            ip6 = (struct.pack('!IHBB', 0x60000000, 8 + len(chunk), 44, 64) +
+                   src_b + dst_b)
+            frames.append(ether + ip6 + frag + chunk)
+            off += len(chunk)
+        return frames
+
+    def sendto(self, data, address):
+        dst = address[0] if isinstance(address, tuple) else address
+        for frame in self._build_frames(data, dst):
+            self.sock.send(frame)
+
+    def _parse(self, frame):
+        if len(frame) < 14 + 40:
+            return None
+        if frame[6:12] != self.target_mac:
+            return None
+        off = 12
+        etype = struct.unpack('!H', frame[off:off + 2])[0]
+        off += 2
+        while etype in (0x8100, 0x88a8, 0x9100):
+            if len(frame) < off + 4:
+                return None
+            etype = struct.unpack('!H', frame[off + 2:off + 4])[0]
+            off += 4
+        if etype != self.ETH_P_IPV6:
+            return None
+        ip_off = off
+        if len(frame) < ip_off + 40:
+            return None
+        ip = frame[ip_off:ip_off + 40]
+        if (ip[0] >> 4) != 6:
+            return None
+        next_hdr = ip[6]
+        payload_len = struct.unpack('!H', ip[4:6])[0]
+        if payload_len == 0:
+            return None
+        start = ip_off + 40
+        end = min(len(frame), start + payload_len)
+        src = socket.inet_ntop(socket.AF_INET6, ip[8:24])
+        off = start
+        if next_hdr == 44:
+            if end - off < 8:
+                return None
+            frag_next, _, frag_off = struct.unpack('!BBH', frame[off:off + 4])
+            if frag_off & 0xfff8:
+                return None
+            next_hdr = frag_next
+            off += 8
+        if next_hdr != 17 or end - off < 8:
+            return None
+        sport, dport, ulen, _ = struct.unpack('!HHHH', frame[off:off + 8])
+        if sport != DHCP6_CLIENT_PORT or dport != DHCP6_SERVER_PORT:
+            return None
+        if ulen < 8 or end - off < ulen:
+            return None
+        payload = frame[off + 8:off + ulen]
+        if not payload:
+            return None
+        return payload, src
+
+    def recvmsg(self, bufsize=4096, ancbufsize=0):
+        while True:
+            try:
+                frame, ancdata, flags, addr = self.sock.recvmsg(bufsize, ancbufsize)
+            except OSError:
+                return b'', [], 0, None
+            if not frame:
+                continue
+            outgoing = getattr(socket, 'PACKET_OUTGOING', -1)
+            if isinstance(addr, tuple) and len(addr) > 2 and addr[2] == outgoing:
+                continue
+            parsed = self._parse(frame)
+            if parsed is None:
+                continue
+            payload, src = parsed
+            return payload, ancdata, flags, (src, DHCP6_CLIENT_PORT, 0, self.ifindex)
+
+
 def create_socket():
+    if not IS_WINDOWS and _transport in ('raw', 'auto') and _target_mac is not None:
+        return RawDhcp6Socket(_ifname, _ifindex, _target_mac), _scopeid
+    if not IS_WINDOWS and _transport == 'raw':
+        raise RuntimeError('raw transport requires a target MAC')
     s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
