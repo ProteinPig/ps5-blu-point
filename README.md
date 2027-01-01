@@ -154,7 +154,7 @@ fd-table growth, ARW, payload call, R11ck repair, then `MOTO_POST_ELF`
 # Linux (recommended: use the docker-compose deployment)
 sudo python3 exploit.py --iface eth0 --firmware 14.00 --native-gpu-growth \
   --target-ip 10.77.0.2 --ra-interval 1 --forever \
-  --target-mac 68:28:6c:10:4a:b7 --ra-dst fe80::6a28:6cff:fe10:4ab7 \
+  --target-mac aa:bb:cc:dd:ee:ff --ra-dst fe80::aaaa:bbbb:cccc:dddd \
   --ra-profile auto -v
 
 # Dry run (stop after GOT leak, print library bases)
@@ -190,7 +190,7 @@ sudo MOTO_BOOT_DELAY=12 MOTO_LEVELS=2048,4096,8192 \
   MOTO_POST_ELF=/payloads/pldmgr.elf \
   python3 exploit.py --iface eth0 --target-ip 10.77.0.2 --firmware 14.00 \
   --native-gpu-growth --ra-interval 1 \
-  --target-mac 68:28:6c:10:4a:b7 --ra-dst fe80::6a28:6cff:fe10:4ab7 \
+  --target-mac aa:bb:cc:dd:ee:ff --ra-dst fe80::aaaa:bbbb:cccc:dddd \
   --ra-profile auto
 ```
 
