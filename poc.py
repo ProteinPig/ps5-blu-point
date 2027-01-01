@@ -124,6 +124,7 @@ _ifindex = None
 _ifname = None
 _scapy_iface = None
 _scopeid = None   # IPv6 scope ID for socket ops (may differ from _ifindex on Windows)
+RA_DST = 'ff02::1'   # unicast to the PS5 link-local on a shared LAN to avoid waking other hosts
 
 
 def _resolve_scopeid_windows():
@@ -340,18 +341,70 @@ def create_socket():
 
 
 _ra_count = 0
+_ra_profile = 'auto'    # 'auto' | 'low' | 'full' (set from --ra-profile)
+_ra_start = None        # time the low RA started (auto-switch to full after 20s)
+_ra_full_mode = False   # True once we fall back to the full RA
+
+def _ra_slla_option(mac):
+    return b'\x01\x01' + mac
+
+
+def _select_ra_profile():
+    """auto: start with the low-impact RA, fall back to the full RA after 20s
+    if the console has not started DHCPv6."""
+    global _ra_start, _ra_full_mode
+    if _ra_profile == 'full':
+        return 'full'
+    if _ra_profile == 'low':
+        return 'low'
+    if _ra_full_mode:
+        return 'full'
+    if _ra_start is None:
+        _ra_start = time.time()
+    if time.time() - _ra_start >= 20:
+        _ra_full_mode = True
+        print('  [RA] no Solicit after 20s; switching to full RA profile')
+        return 'full'
+    return 'low'
+
+
+def reset_ra_profile():
+    """Reset the auto RA profile timer (call at the start of each attempt).
+
+    The OpenWrt daemon spawns a fresh exploit process per attempt, so its
+    auto profile starts from 'low' every time.  Our forever mode reuses one
+    process across _run_once() calls, so reset explicitly.
+    """
+    global _ra_start, _ra_full_mode
+    _ra_start = None
+    _ra_full_mode = False
+
+
+def _build_ra(mac, profile):
+    """Build an ICMPv6 RA. full carries the 2001:0d20::/64 prefix (as before);
+    low is M=1 O=1 only with lifetime=0 and no prefix (lighter touch)."""
+    if profile == 'full':
+        return (struct.pack('>BBH', 134, 0, 0) +
+                struct.pack('>BBH', 64, 0xC0, 1800) +
+                struct.pack('>II', 0, 0) +
+                struct.pack('BB', 3, 4) + struct.pack('BB', 64, 0xC0) +
+                struct.pack('>II', 7200, 3600) + struct.pack('>I', 0) +
+                b'\x20\x01\x0d\x20' + b'\x00' * 12 +
+                _ra_slla_option(mac))
+    return (struct.pack('>BBH', 134, 0, 0) +
+            struct.pack('>BBH', 64, 0xC0, 0) +
+            struct.pack('>II', 0, 0) +
+            _ra_slla_option(mac))
+
 
 def send_ra():
     global _ra_count
     _ra_count += 1
     mac = get_mac_address()
-
-    ra = struct.pack('>BBH', 134, 0, 0) + struct.pack('>BBH', 64, 0xC0, 1800)
-    ra += struct.pack('>II', 0, 0)
-    ra += struct.pack('BB', 3, 4) + struct.pack('BB', 64, 0xC0)
-    ra += struct.pack('>II', 7200, 3600) + struct.pack('>I', 0)
-    ra += b'\x20\x01\x0d\x20' + b'\x00' * 12
-    ra += struct.pack('BB', 1, 1) + mac
+    profile = _select_ra_profile()
+    ra = _build_ra(mac, profile)
+    desc = ('M=1 O=1 prefix=2001:0d20::/64 lifetime=1800'
+            if profile == 'full' else 'M=1 O=1 no-prefix lifetime=0')
 
     if IS_WINDOWS:
         try:
@@ -361,16 +414,18 @@ def send_ra():
             )
             pkt = (Ether(dst='33:33:00:00:00:01') /
                    IPv6(dst='ff02::1', hlim=255) /
-                   ICMPv6ND_RA(M=1, O=1, routerlifetime=1800) /
-                   ICMPv6NDOptPrefixInfo(
-                       prefixlen=64, L=1, A=1,
-                       validlifetime=7200, preferredlifetime=3600,
-                       prefix='2001:0d20::') /
-                   ICMPv6NDOptSrcLLAddr(
-                       lladdr=':'.join(f'{b:02x}' for b in mac)))
+                   ICMPv6ND_RA(M=1, O=1,
+                               routerlifetime=(1800 if profile == 'full' else 0)))
+            if profile == 'full':
+                pkt /= ICMPv6NDOptPrefixInfo(
+                    prefixlen=64, L=1, A=1,
+                    validlifetime=7200, preferredlifetime=3600,
+                    prefix='2001:0d20::')
+            pkt /= ICMPv6NDOptSrcLLAddr(
+                lladdr=':'.join(f'{b:02x}' for b in mac))
             sendp(pkt, iface=_scapy_iface, verbose=False)
             vprint(f'  [RA#{_ra_count}] Sent via Scapy to ff02::1 on {_scapy_iface} '
-                   f'(M=1 O=1 prefix=2001:0d20::/64 mac={":".join(f"{b:02x}" for b in mac)})')
+                   f'({desc} mac={":".join(f"{b:02x}" for b in mac)})')
         except ImportError:
             print('[!] Scapy not installed — cannot send RA.')
             print('    pip install scapy  +  Npcap from npcap.com')
@@ -386,12 +441,12 @@ def send_ra():
             s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 255)
             s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_UNICAST_HOPS, 255)
             s.setsockopt(socket.SOL_SOCKET, 25, _ifname.encode() + b'\x00')
-            dest = socket.getaddrinfo('ff02::1', None, socket.AF_INET6,
+            dest = socket.getaddrinfo(RA_DST, None, socket.AF_INET6,
                                        socket.SOCK_RAW, 0, 0)[0][4]
             s.sendto(ra, (dest[0], dest[1], dest[2], _scopeid))
             s.close()
-            vprint(f'  [RA#{_ra_count}] Sent {len(ra)}B ICMPv6 RA to ff02::1%{_ifname} '
-                   f'(M=1 O=1 prefix=2001:0d20::/64 mac={":".join(f"{b:02x}" for b in mac)})')
+            vprint(f'  [RA#{_ra_count}] Sent {len(ra)}B ICMPv6 RA to {RA_DST}%{_ifname} '
+                   f'({desc} mac={":".join(f"{b:02x}" for b in mac)})')
         except PermissionError:
             print('[!] Raw socket denied. Run with sudo.')
             sys.exit(1)
@@ -399,6 +454,49 @@ def send_ra():
             print(f'[!] RA send failed: {e}')
             return False
     return True
+
+
+def send_ra_cleanup(rounds=3):
+    """Withdraw the prefix, default route and M/O flags we advertised.
+
+    Sends Router Advertisements with lifetime=0 and zeroed prefix lifetimes so
+    the console/network forgets the route we injected.  Mirrors the OpenWrt
+    luci-app-ps5blu cleanup so a jailbroken console's network stack is left in
+    a clean state.  Linux only.
+    """
+    if IS_WINDOWS:
+        print('[!] RA cleanup is only implemented on Linux')
+        return False
+    mac = get_mac_address()
+    ra = (struct.pack('>BBH', 134, 0, 0) +
+          struct.pack('>BBH', 64, 0x00, 0) +
+          struct.pack('>II', 0, 0) +
+          struct.pack('BB', 3, 4) + struct.pack('BB', 64, 0x00) +
+          struct.pack('>II', 0, 0) + struct.pack('>I', 0) +
+          b'\x20\x01\x0d\x20' + b'\x00' * 12 +
+          struct.pack('BB', 1, 1) + mac)
+    try:
+        s = socket.socket(socket.AF_INET6, socket.SOCK_RAW,
+                          socket.IPPROTO_ICMPV6)
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 255)
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_UNICAST_HOPS, 255)
+        s.setsockopt(socket.SOL_SOCKET, 25, _ifname.encode() + b'\x00')
+        dest = socket.getaddrinfo(RA_DST, None, socket.AF_INET6,
+                                   socket.SOCK_RAW, 0, 0)[0][4]
+        for i in range(rounds):
+            s.sendto(ra, (dest[0], dest[1], dest[2], _scopeid))
+            if i + 1 < rounds:
+                time.sleep(0.2)
+        s.close()
+        vprint(f'  [RA] Sent {rounds} withdraw RA(s) '
+               f'(M=0 O=0 lifetime=0, prefix lifetime=0)')
+        return True
+    except PermissionError:
+        print('[!] Raw socket denied. Run with sudo.')
+        return False
+    except Exception as e:
+        print(f'[!] RA cleanup failed: {e}')
+        return False
 
 
 def send_pkt(sock, pkt, dst, ifidx):

@@ -10,6 +10,50 @@ https://github.com/user-attachments/assets/3fa6a87e-b61e-4d9c-bab6-b09c4fc2942c
 
 > **System stability is not guaranteed.** The exploit hijacks a DHCPv6 timer callback inside `libSceNet`'s timer manager thread and corrupts the timer chain and session list via heap unlink. While `repair_net_state` zeroes the corrupted data structures and releases the sceNetSync(3) mutex, the hijacked thread either halts in an infinite sleep or exits via `scePthreadExit`, and the network stack internals remain in a non-standard state. PSN sign-in, "Test Internet Connection", and network-heavy operations after exploitation may behave unexpectedly or crash. A full power cycle restores normal operation.
 
+## proteinpig fork changes
+
+Fork of [christiangildev/ps5-blu-point](https://github.com/christiangildev/ps5-blu-point)
+`main` @ `725a71b`, focused on the **14.00 native-GPU jailbreak chain** and
+transport/trigger robustness. Docker deployment lives in
+[proteinpig/ps5-blu-point-docker](https://github.com/proteinpig/ps5-blu-point-docker).
+
+### Post-jailbreak ELF injection (jailbreak-only, no HEN)
+
+- `MOTO_POST_ELF=/path/to/elf` — after `verifyOk` + `jxOk` (and post phases),
+  send this ELF to the elfldr socksrv (TCP 9021) instead of the HEN
+  bootstrapper (`auto_send_hen` is skipped). `MOTO_POST_ELF_WAIT` (default 30)
+  is the stdout read timeout; `MOTO_POST_ELF_WAIT_PORT` (default 25) is how
+  long to wait for 9021 to accept.
+- The R11ck event-loop restart now also runs in jailbreak-only mode
+  (`if hen_ok or post_elf_ok`).
+
+### RA / shared-LAN scoping
+
+- `--ra-dst <addr>` — unicast Router Advertisements to one address (default
+  `ff02::1`). Set to the PS5 link-local on a shared LAN so only the console
+  is woken by the RA.
+- `--ra-profile {auto,low,full}` — `low` = M=1 O=1, lifetime 0, no prefix;
+  `full` = the original RA with the `2001:0d20::/64` prefix. `auto` (default)
+  starts low and switches to full after 20 s without a Solicit.
+- `poc.send_ra_cleanup(rounds=3)` + env `MOTO_CLEANUP_RA=1` — after a
+  successful jailbreak (after the R11ck restart), withdraw the advertised RA
+  (M=0 O=0 lifetime 0, prefix lifetime 0).
+- `MOTO_SKIP_JAILBROKEN` (default 1) — before answering a Solicit, check
+  whether 9021 is open (already jailbroken) and skip. Now applies in both
+  single and `--forever` mode (was `--forever` only).
+
+(The `--ra-profile` / `--cleanup-ra` ideas come from
+[ssfly33/openwrt-ps5blu](https://github.com/ssfly33/openwrt-ps5blu).)
+
+### Fixes
+
+- `--forever`: `_run_once` used to `sock.close()` the shared DHCPv6 socket, so
+  the next iteration crashed in `select` with fd -1. Now it only closes in
+  single-shot mode.
+- `poc.reset_ra_profile()` is called at the start of every `_run_once` attempt
+  so the auto RA-profile timer resets per attempt (matches the per-attempt
+  process spawn of the OpenWrt daemon).
+
 ## Vulnerabilities
 
 Three chained bugs in `libSceNet.sprx`:

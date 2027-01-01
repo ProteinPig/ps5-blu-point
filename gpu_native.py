@@ -12,11 +12,13 @@ Stages are host-driven like the JS poc_run rounds: each stage reports its
 syscall results over the existing TCP connection and reloads the next
 host-built ROP stage into an alternating buffer in the malloc'd arena.
 """
+import os
 import struct
 import time
 
 import rop as _r
 from rop import Rop, wrap
+import poc as _poc
 
 # Fixed probe757 layout (14.00 GPU exploit constants)
 P756_P = 0x605000000
@@ -5473,6 +5475,78 @@ def boot_phase_info(proc_names, proc_count):
     return {'settled': settled, 'procs': pc, 'full_markers': full}
 
 
+def send_post_jailbreak_elf(ps5_ip, path, wait=30.0, log=print):
+    """Jailbreak-only: send a local ELF to the elfldr socksrv (TCP 9021).
+
+    Used when MOTO_POST_ELF is set: after verifyOk the fork skips the
+    AniketosHEN bootstrapper and sends this ELF (e.g. pldmgr) instead.
+    elfldr reads the ELF and streams its stdout back on the socket.
+    """
+    import socket
+    try:
+        with open(path, 'rb') as fp:
+            data = fp.read()
+    except OSError as e:
+        log(f'[INJECT] cannot read {path}: {e}')
+        return False
+    if len(data) < 64 or data[:4] != b'\x7fELF':
+        log(f'[INJECT] not an ELF file: {path}')
+        return False
+    log(f'[INJECT] sending {os.path.basename(path)} ({len(data)}B) -> {ps5_ip}:9021')
+    # The elfldr socksrv :9021 opens a little after verifyOk (the fork's
+    # auto_send_hen waits up to 25s for it).  Poll until it accepts.
+    try:
+        sock_wait = float(os.environ.get('MOTO_POST_ELF_WAIT_PORT', '25'))
+    except Exception:
+        sock_wait = 25.0
+    deadline = time.time() + sock_wait
+    s = None
+    while time.time() < deadline:
+        try:
+            s = socket.create_connection((ps5_ip, 9021), timeout=1)
+            break
+        except OSError:
+            s = None
+            time.sleep(0.5)
+    if s is None:
+        log(f'[INJECT] 9021 did not open for {ps5_ip} within {sock_wait:.0f}s')
+        return False
+    log('[INJECT] 9021 open')
+    try:
+        s.settimeout(0.5)
+        s.sendall(data)
+        log(f'[INJECT] sent; waiting up to {wait:.0f}s for payload output')
+        deadline = time.time() + wait
+        buf = b''
+        lines = 0
+        while time.time() < deadline:
+            try:
+                ch = s.recv(4096)
+                if not ch:
+                    break
+                buf += ch
+                while b'\n' in buf:
+                    line, buf = buf.split(b'\n', 1)
+                    txt = line.decode('utf-8', 'replace').strip()
+                    if txt:
+                        log('[INJECT] ' + txt)
+                        lines += 1
+            except socket.timeout:
+                continue
+        if buf.strip():
+            log('[INJECT] ' + buf.decode('utf-8', 'replace').strip())
+        log(f'[INJECT] done: payload output lines={lines}')
+        return True
+    except OSError as e:
+        log(f'[INJECT] send failed: {e}')
+        return False
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
 def auto_send_hen(ps5_ip, artifacts_dir='/artifacts', log=print,
                   proc_names=None, proc_count=None):
     """Send kstuff + AniketosHEN 2.1 bootstrapper to socksrv :9021.
@@ -6009,7 +6083,21 @@ def run_growth_full(conn, N, LC, LK, BUF_ADDR, recv_n, ps5_ip=None):
     # dentro de auto_send_hen.  Aqui NO se re-invoca main (moto-93b).
     # R11bl: only auto-HEN after post phases completed; skip on aborted/dead console.
     hen_ok = False
-    if post_ok and p.q.get('verifyOk') and p.q.get('jxOk'):
+    post_elf_ok = False
+    post_elf = (os.environ.get('MOTO_POST_ELF') or '').strip()
+    if post_ok and p.q.get('verifyOk') and p.q.get('jxOk') and post_elf:
+        # Jailbreak-only mode: skip HEN; send the post-jailbreak ELF (pldmgr)
+        # to the elfldr socksrv on 9021 instead.
+        try:
+            print(f'    post-call: MOTO_POST_ELF={post_elf} -> send ELF, skip HEN')
+            try:
+                w = float(os.environ.get('MOTO_POST_ELF_WAIT', '30'))
+            except Exception:
+                w = 30.0
+            post_elf_ok = bool(send_post_jailbreak_elf(ps5_ip, post_elf, w))
+        except Exception as e:
+            print(f'    grow full: MOTO_POST_ELF send failed: {e}')
+    elif post_ok and p.q.get('verifyOk') and p.q.get('jxOk'):
         # R11cj: red de seguridad post-payload-call: si full<4 -> NO enviar
         # HEN (heartbeats 0.25s max 4s); si canal muerto/timeout -> C' sin
         # bootstrapper (no sube boot_state R11cd).
@@ -6034,10 +6122,21 @@ def run_growth_full(conn, N, LC, LK, BUF_ADDR, recv_n, ps5_ip=None):
             except Exception as e:
                 print(f'    grow full: auto_send_hen failed: {e}')
     restart_ok = False
-    if hen_ok:
+    if hen_ok or post_elf_ok:
         # R11ck-17: socketex cred bit cleared earlier (jit_exec, before the
         # verify restore disabled the fchown write primitive); restart now.
+        # R11ck net repair is a pure ROP stage on libSceNet state and does not
+        # need HEN; it also runs in jailbreak-only (MOTO_POST_ELF) mode.
         restart_ok = _send_eventloop_restart(conn, p, N, LC, LK, 'grow full')
+    # Optional: withdraw the RA we advertised after a successful jailbreak so
+    # the console/network forgets the injected route (MOTO_CLEANUP_RA=1).
+    if (post_ok and p.q.get('verifyOk') and p.q.get('jxOk')
+            and (os.environ.get('MOTO_CLEANUP_RA', '0').strip().lower()
+                 not in ('0', 'false', 'no', 'off'))):
+        try:
+            _poc.send_ra_cleanup(3)
+        except Exception as e:
+            print(f'    grow full: RA cleanup failed: {e}')
     if not restart_ok:
         try:
             which = p.cur_stage
