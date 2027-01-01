@@ -12,6 +12,10 @@ https://github.com/user-attachments/assets/3fa6a87e-b61e-4d9c-bab6-b09c4fc2942c
 
 ## proteinpig fork changes
 
+> Branch layout: `main` tracks Gl0ttis/ps5-blu-point upstream. This branch
+> (`14.00-native-gpu`) is our working branch: christiangildev/ps5-blu-point
+> `main` @ `725a71b` (14.00 native-GPU chain + R11ck) plus the changes below.
+
 Fork of [christiangildev/ps5-blu-point](https://github.com/christiangildev/ps5-blu-point)
 `main` @ `725a71b`, focused on the **14.00 native-GPU jailbreak chain** and
 transport/trigger robustness. Docker deployment lives in
