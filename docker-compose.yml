@@ -81,7 +81,6 @@ services:
       MOTO_SAVEDUMP: ${MOTO_SAVEDUMP:-0}
       MOTO_RUN: ${MOTO_RUN:-}
       # 1 = skip an already-jailbroken PS5 (9021 open); do not re-trigger.
-      MOTO_SKIP_JAILBROKEN: ${MOTO_SKIP_JAILBROKEN:-1}
       # 1 = after verifyOk withdraw the RA we advertised (cleanup-ra)
       MOTO_CLEANUP_RA: ${MOTO_CLEANUP_RA:-1}
       # standby monitor (openwrt-ps5blu): while 8084/9021 are open (already
