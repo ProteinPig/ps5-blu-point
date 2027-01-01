@@ -5547,6 +5547,73 @@ def send_post_jailbreak_elf(ps5_ip, path, wait=30.0, log=print):
             pass
 
 
+def send_payloads(ps5_ip, elf_paths, wait=30.0, log=print, port=9021):
+    """Send one or more ELF files to the elfldr socksrv (TCP 9021) over IPv6
+    link-local after a successful jailbreak (verifyOk && jxOk).  Mirrors
+    Gl0ttis --send: waits up to `wait` s for the port, then sends each ELF in
+    order.  Used when MOTO_SEND is set (comma-separated paths from exploit.py
+    --send).  elfldr streams the payload's stdout back on the socket; we print
+    it as [INJECT] lines.
+    """
+    import socket
+    if not elf_paths:
+        return True
+    if isinstance(elf_paths, str):
+        elf_paths = [elf_paths]
+    # Resolve link-local: reuse the ps5_ip (IPv4) or fall back to the caller
+    # providing a host; Gl0ttis uses the Solicit source link-local.  Here we
+    # accept the IPv4 used by MOTO_POST_ELF so the socksrv is reachable on the
+    # same LAN.
+    s = None
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        try:
+            s = socket.create_connection((ps5_ip, port), timeout=1)
+            break
+        except OSError:
+            s = None
+            time.sleep(0.5)
+    if s is None:
+        log(f'[INJECT] 9021 did not open for {ps5_ip} within {wait:.0f}s')
+        return False
+    s.close()
+    time.sleep(1)
+    ok = True
+    for path in elf_paths:
+        path = path.strip()
+        if not path:
+            continue
+        try:
+            with open(path, 'rb') as fp:
+                data = fp.read()
+        except OSError as e:
+            log(f'[INJECT] cannot read {path}: {e}')
+            ok = False
+            continue
+        if len(data) < 64 or data[:4] != b'\x7fELF':
+            log(f'[INJECT] not an ELF file: {path}')
+            ok = False
+            continue
+        name = os.path.basename(path)
+        log(f'[INJECT] sending {name} ({len(data)}B) -> {ps5_ip}:{port}')
+        try:
+            s = socket.create_connection((ps5_ip, port), timeout=10)
+            s.sendall(data)
+            s.shutdown(socket.SHUT_WR)
+            try:
+                resp = s.recv(256)
+            except OSError:
+                resp = b''
+            s.close()
+            status = resp.decode('utf-8', errors='replace').split('\n')[0].strip() if resp else 'ok'
+            log(f'[INJECT] sent {name}: {status}')
+        except OSError as e:
+            log(f'[INJECT] failed to send {name}: {e}')
+            ok = False
+        time.sleep(1)
+    return ok
+
+
 def auto_send_hen(ps5_ip, artifacts_dir='/artifacts', log=print,
                   proc_names=None, proc_count=None):
     """Send kstuff + AniketosHEN 2.1 bootstrapper to socksrv :9021.
@@ -6121,6 +6188,17 @@ def run_growth_full(conn, N, LC, LK, BUF_ADDR, recv_n, ps5_ip=None):
                                 else p.q.get('payloadProcCount'))))
             except Exception as e:
                 print(f'    grow full: auto_send_hen failed: {e}')
+    # --send / MOTO_SEND: generic ELF payload delivery (independent of
+    # MOTO_POST_ELF).  Comma-separated local paths sent to the elfldr socksrv
+    # after a successful jailbreak.
+    if post_ok and p.q.get('verifyOk') and p.q.get('jxOk'):
+        _moto_send = (os.environ.get('MOTO_SEND') or '').strip()
+        if _moto_send:
+            try:
+                _send_ok = bool(send_payloads(ps5_ip, _moto_send.split(',')))
+                print(f'    grow full: MOTO_SEND -> send payloads ok={_send_ok}')
+            except Exception as e:
+                print(f'    grow full: MOTO_SEND send failed: {e}')
     restart_ok = False
     if hen_ok or post_elf_ok:
         # R11ck-17: socketex cred bit cleared earlier (jit_exec, before the

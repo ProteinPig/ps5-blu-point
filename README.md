@@ -291,6 +291,25 @@ See [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
   (elfldr, GPL-3.0-or-later), `payloads/pldmgr.elf` (GPL-3.0). License texts
   and the pldmgr source archive are in [`licenses/`](licenses/).
 
+## General fixes pulled in from Gl0ttis upstream
+
+These come from Gl0ttis/ps5-blu-point `main` (post-split) and apply to the
+14.00 native-GPU chain too:
+
+- `--send <ELF>` / `MOTO_SEND` — after a successful jailbreak (`verifyOk &&
+  jxOk`), send one or more ELF files to the elfldr socksrv (TCP 9021).
+  `exploit.py` exposes `--send` (repeatable, comma-joined into `MOTO_SEND`);
+  `gpu_native.send_payloads()` waits for 9021 then sends each ELF in order.
+  Independent of `MOTO_POST_ELF`.
+- forever serialization `_active_stage` — while a TCP worker is in flight, a
+  retransmitted Solicit no longer re-enters `_run_once` and clobbers the live
+  stage (main loop polls the Event at 0.2s).
+- RA priority High (`prf=1`, flags `0xC8`) on the full-profile RA — our RA wins
+  over a competing router on a shared LAN.
+- DHCPv6 socket `SO_BINDTODEVICE` — the UDP/547 socket is bound to the
+  interface, so it stops receiving stray DHCPv6 from other NICs (matches the RA
+  raw socket).
+
 ## Docker deployment
 
 Docker files live in this repo (branch `14.00-native-gpu`): `Dockerfile`,

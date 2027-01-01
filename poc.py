@@ -324,9 +324,12 @@ def create_socket():
             s.bind(('::', DHCP6_SERVER_PORT))
     else:
         s.bind(('::', DHCP6_SERVER_PORT))
+        # Bind to the interface so we don't receive stray DHCPv6 from other
+        # NICs (Gl0ttis b80354b); matches the RA raw socket which already uses
+        # SO_BINDTODEVICE.
         try:
-            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_RECVPKTINFO, 1)
-        except (OSError, AttributeError):
+            s.setsockopt(socket.SOL_SOCKET, 25, _ifname.encode() + b'\x00')
+        except OSError:
             pass
 
     mreq = socket.inet_pton(socket.AF_INET6, 'ff02::1:2')
@@ -384,8 +387,9 @@ def _build_ra(mac, profile):
     """Build an ICMPv6 RA. full carries the 2001:0d20::/64 prefix (as before);
     low is M=1 O=1 only with lifetime=0 and no prefix (lighter touch)."""
     if profile == 'full':
+        # prf=1 (High) so our RA wins over competing routers on a shared LAN.
         return (struct.pack('>BBH', 134, 0, 0) +
-                struct.pack('>BBH', 64, 0xC0, 1800) +
+                struct.pack('>BBH', 64, 0xC8, 1800) +
                 struct.pack('>II', 0, 0) +
                 struct.pack('BB', 3, 4) + struct.pack('BB', 64, 0xC0) +
                 struct.pack('>II', 7200, 3600) + struct.pack('>I', 0) +
@@ -415,6 +419,7 @@ def send_ra():
             pkt = (Ether(dst='33:33:00:00:00:01') /
                    IPv6(dst='ff02::1', hlim=255) /
                    ICMPv6ND_RA(M=1, O=1,
+                               prf=(1 if profile == 'full' else 0),
                                routerlifetime=(1800 if profile == 'full' else 0)))
             if profile == 'full':
                 pkt /= ICMPv6NDOptPrefixInfo(
