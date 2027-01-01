@@ -4,8 +4,8 @@
 # deployment files (this Dockerfile, docker-compose.yml, entrypoint.sh,
 # .env.example, payloads/) are in the same repo (branch 14.00-native-gpu).
 #
-# Python stdlib + numpy (gpu_native.py DST-scan imports numpy); iproute2 is
-# the only OS package.
+# Python stdlib + numpy (gpu_native.py DST-scan imports numpy); iproute2 for
+# interface setup, iputils-ping for the standby / cold-boot liveness checks.
 
 FROM python:3.12-slim-bookworm
 
@@ -13,7 +13,7 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends iproute2 \
+ && apt-get install -y --no-install-recommends iproute2 iputils-ping \
  && rm -rf /var/lib/apt/lists/* \
  && pip install --no-cache-dir numpy
 
