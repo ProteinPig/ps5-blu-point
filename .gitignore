@@ -16,3 +16,4 @@ chains/
 writeup.md
 firmware/
 tools/verify.py
+PORTING_CHECKLIST.md
